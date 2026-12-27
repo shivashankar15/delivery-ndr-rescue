@@ -2,6 +2,8 @@ services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    networks:
+      - dellivery_internal
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-dellivery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dellivery}
@@ -16,18 +18,57 @@ services:
       timeout: 5s
       retries: 10
 
+  tms-gateway:
+    build:
+      context: ./tms-gateway
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks:
+      - dellivery_internal
+    expose:
+      - "8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET:-dev-only-gateway-secret-change-me}
+      GATEWAY_SHARED_SECRET_NEXT: ${GATEWAY_SHARED_SECRET_NEXT:-}
+      LOG_HASH_SALT: ${PII_HASH_SALT:-dev-only-change-in-production}
+      TMS_BASE_URL: ${TMS_BASE_URL:-https://d2fx6o52qv8n2b.cloudfront.net}
+      TMS_RATE_LIMIT_PER_MINUTE: ${TMS_RATE_LIMIT_PER_MINUTE:-25}
+      STARTUP_QUARANTINE_SECONDS: ${STARTUP_QUARANTINE_SECONDS:-60}
+      RATE_LIMIT_STATE_PATH: /var/lib/tms-gateway/rate_limit_state.json
+      WRITE_RETRY_ON_429: ${WRITE_RETRY_ON_429:-false}
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-12}
+    volumes:
+      - tms_gateway_state:/var/lib/tms-gateway
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 25s
+    networks:
+      - dellivery_internal
     depends_on:
       db:
         condition: service_healthy
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-dellivery}:${POSTGRES_PASSWORD:-dellivery}@db:5432/${POSTGRES_DB:-dellivery_ndr}
+      TMS_GATEWAY_MODE: ${TMS_GATEWAY_MODE:-python}
+      TMS_GATEWAY_URL: ${TMS_GATEWAY_URL:-http://tms-gateway:8080}
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET:-dev-only-gateway-secret-change-me}
     ports:
       - "8000:8000"
     healthcheck:
@@ -41,6 +82,8 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     restart: unless-stopped
+    networks:
+      - dellivery_internal
     depends_on:
       backend:
         condition: service_started
@@ -49,5 +92,10 @@ services:
     ports:
       - "3000:3000"
 
+networks:
+  dellivery_internal:
+    driver: bridge
+
 volumes:
   postgres_data:
+  tms_gateway_state:

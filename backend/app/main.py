@@ -10,7 +10,8 @@ from app.api.routes import ops as ops_routes
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import AsyncSessionLocal, create_engine_and_sessionmaker
-from app.integrations.tms_client import PriorityRateLimiter, TmsClient
+from app.integrations.tms_client import PriorityRateLimiter, TmsGatewayPort
+from app.integrations.rust_gateway_client import build_tms_client
 from app.services.outbox_service import OutboxService
 from app.workers.ndr_poller import NdrPoller
 from app.workers.reminder_worker import ReminderWorker
@@ -33,12 +34,14 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         app.state.reminder_worker = None
         poller_task: asyncio.Task[None] | None = None
         reminder_task: asyncio.Task[None] | None = None
-        poller_client: TmsClient | None = None
+        poller_client: TmsGatewayPort | None = None
 
         if settings.tms_api_key:
             limiter = PriorityRateLimiter(rate_per_minute=settings.tms_rate_limit_per_minute)
             app.state.tms_rate_limiters[settings.tms_api_key] = limiter
-            recovery_client = TmsClient(settings.tms_api_key, rate_limiter=limiter)
+            recovery_client = build_tms_client(
+                settings.tms_api_key, rate_limiter=limiter, settings=settings
+            )
             try:
                 async with (app_session_factory if custom_settings is not None else AsyncSessionLocal)() as rec_session:
                     recovered = await OutboxService(rec_session, recovery_client).reconcile_pending_outbox()
@@ -51,7 +54,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
         if settings.ndr_poller_enabled and settings.tms_api_key:
             limiter = app.state.tms_rate_limiters[settings.tms_api_key]
-            poller_client = TmsClient(settings.tms_api_key, rate_limiter=limiter)
+            poller_client = build_tms_client(
+                settings.tms_api_key, rate_limiter=limiter, settings=settings
+            )
             poller = NdrPoller(
                 app_session_factory if custom_settings is not None else AsyncSessionLocal,
                 poller_client,

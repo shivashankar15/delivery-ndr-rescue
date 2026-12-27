@@ -3,7 +3,7 @@ import hashlib
 import json
 import uuid
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -14,8 +14,12 @@ from app.core.logging import get_logger
 from app.core.time import utc_now
 from app.integrations.tms_client import (
     TmsAmbiguousWriteError,
-    TmsClient,
+    TmsAuthError,
     TmsError,
+    TmsGatewayPort,
+    TmsGatewayPreSendError,
+    TmsRateLimitError,
+    TmsTransientError,
     TmsValidationError,
 )
 from app.models.audit_log import AuditLog
@@ -61,7 +65,7 @@ class OutboxService:
     reconciles ambiguous write failures via GET /v1/shipments/{awb}.
     """
 
-    def __init__(self, session: AsyncSession, tms_client: TmsClient) -> None:
+    def __init__(self, session: AsyncSession, tms_client: TmsGatewayPort) -> None:
         self.session = session
         self.tms_client = tms_client
 
@@ -371,6 +375,67 @@ class OutboxService:
                     actor=actor,
                     original_error=str(exc),
                 )
+
+            except TmsAuthError as exc:
+                outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                outbox.last_http_status = exc.status_code
+                outbox.last_error = str(exc)
+                self.session.add(
+                    AuditLog(
+                        entity_type="shipment",
+                        entity_id=awb,
+                        event_type="TMS_WRITE_AUTH_ERROR",
+                        actor=actor,
+                        metadata_json={"action_type": action_type, "error_code": exc.error_code},
+                    )
+                )
+                await self.session.commit()
+                return outbox, None
+
+            except (TmsGatewayPreSendError, TmsRateLimitError) as exc:
+                # Pre-send failure or rate-limit rejection: zero upstream mutation occurred.
+                # Keep PENDING (with retry delay) while attempts remain, or escalate after repeated failure.
+                outbox.status = (
+                    OutboxStatus.PENDING.value
+                    if outbox.attempts < 3
+                    else OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                )
+                outbox.last_http_status = exc.status_code
+                outbox.last_error = str(exc)
+                if exc.retry_after_seconds:
+                    outbox.next_retry_at = utc_now() + timedelta(seconds=exc.retry_after_seconds)
+                self.session.add(
+                    AuditLog(
+                        entity_type="shipment",
+                        entity_id=awb,
+                        event_type="TMS_WRITE_DEFERRED_PRE_SEND",
+                        actor=actor,
+                        metadata_json={
+                            "action_type": action_type,
+                            "error_code": exc.error_code,
+                            "retry_after_seconds": exc.retry_after_seconds,
+                            "outbox_status": outbox.status,
+                        },
+                    )
+                )
+                await self.session.commit()
+                return outbox, None
+
+            except TmsTransientError as exc:
+                outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                outbox.last_http_status = exc.status_code
+                outbox.last_error = str(exc)
+                self.session.add(
+                    AuditLog(
+                        entity_type="shipment",
+                        entity_id=awb,
+                        event_type="TMS_WRITE_TRANSIENT_HUMAN_REVIEW",
+                        actor=actor,
+                        metadata_json={"action_type": action_type, "error_code": exc.error_code},
+                    )
+                )
+                await self.session.commit()
+                return outbox, None
 
     async def _reconcile_ambiguous_write(
         self,

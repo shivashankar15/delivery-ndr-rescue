@@ -13,7 +13,8 @@ from app.agents.orchestrator import (
 )
 from app.core.config import get_settings
 from app.db.session import get_db_session
-from app.integrations.tms_client import PriorityRateLimiter, TmsClient, TmsError
+from app.integrations.rust_gateway_client import build_tms_client
+from app.integrations.tms_client import PriorityRateLimiter, TmsError
 from app.models import Conversation, Message, NdrEvent, Shipment
 from app.schemas.ops import (
     BrandConfigResponse,
@@ -255,7 +256,7 @@ async def start_customer_web_chat(
     tms_client = (
         client_override(tms_key, limiter)
         if client_override is not None
-        else TmsClient(tms_key, rate_limiter=limiter)
+        else build_tms_client(tms_key, rate_limiter=limiter, settings=settings)
     )
     try:
         orch = ConversationOrchestrator(session, tms_client)
@@ -322,7 +323,7 @@ async def send_customer_web_chat_message(
     tms_client = (
         client_override(tms_key, limiter)
         if client_override is not None
-        else TmsClient(tms_key, rate_limiter=limiter)
+        else build_tms_client(tms_key, rate_limiter=limiter, settings=settings)
     )
     try:
         orch = ConversationOrchestrator(session, tms_client)

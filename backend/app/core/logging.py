@@ -18,6 +18,11 @@ _SENSITIVE_KEYS = frozenset(
         "api_key",
         "authorization",
         "gemini_api_key",
+        "gateway_shared_secret",
+        "gateway_shared_secret_next",
+        "x-gateway-token",
+        "x-tms-api-key",
+        "ops_api_key",
     }
 )
 

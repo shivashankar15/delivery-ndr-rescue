@@ -18,7 +18,7 @@ from app.agents.language import (
 from app.agents.provider import BaseNluProvider, NluContext, NluTurnOutput, get_nlu_provider
 from app.core.logging import get_logger
 from app.core.time import ist_today, utc_now, valid_reattempt_dates_ist, validate_reattempt_date_ist
-from app.integrations.tms_client import TmsClient, TmsValidationError
+from app.integrations.tms_client import TmsGatewayPort, TmsValidationError
 from app.models.audit_log import AuditLog
 from app.models.conversation import Conversation, ConversationState, TERMINAL_OR_PAUSED_STATES
 from app.models.message import Message
@@ -53,7 +53,7 @@ class ConversationOrchestrator:
     def __init__(
         self,
         session: AsyncSession,
-        tms_client: TmsClient,
+        tms_client: TmsGatewayPort,
         nlu_provider: BaseNluProvider | None = None,
     ) -> None:
         self.session = session

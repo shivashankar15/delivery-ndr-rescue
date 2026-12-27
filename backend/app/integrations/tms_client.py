@@ -4,7 +4,7 @@ import random
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
@@ -35,11 +35,19 @@ class TmsError(Exception):
         status_code: int | None = None,
         error_code: str | None = None,
         retryable: bool = False,
+        retry_after_seconds: int | None = None,
+        pre_send: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
+        self.pre_send = pre_send
+
+
+class TmsAuthError(TmsError):
+    """Internal gateway or upstream TMS authentication/authorization rejection (401/403)."""
 
 
 class TmsValidationError(TmsError):
@@ -47,15 +55,121 @@ class TmsValidationError(TmsError):
 
 
 class TmsRateLimitError(TmsError):
-    """429 rate-limit exhausted after retries."""
+    """429 rate-limit exhausted or cooldown active."""
 
 
 class TmsTransientError(TmsError):
     """5xx or transient connectivity error on read operations."""
 
 
+class TmsGatewayPreSendError(TmsTransientError):
+    """Confirmed pre-transmission failure before upstream TMS mutation handler executed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        retryable: bool = True,
+        retry_after_seconds: int | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status_code,
+            error_code=error_code,
+            retryable=retryable,
+            retry_after_seconds=retry_after_seconds,
+            pre_send=True,
+        )
+
+
 class TmsAmbiguousWriteError(TmsError):
     """Write request timed out or returned ambiguous 5xx after send; must reconcile via GET."""
+
+
+@runtime_checkable
+class TmsGatewayPort(Protocol):
+    """Transport-agnostic outbound TMS client port implemented by Python TmsClient and RustGatewayTmsClient."""
+
+    async def close(self) -> None: ...
+
+    async def __aenter__(self) -> "TmsGatewayPort": ...
+
+    async def __aexit__(self, *args: object) -> None: ...
+
+    async def get_ndr_page(
+        self,
+        *,
+        status: str = "open",
+        page: int = 1,
+        per_page: int = 50,
+        priority: RequestPriority = RequestPriority.LOW,
+    ) -> TmsNdrPage: ...
+
+    async def get_ndr_by_awb(
+        self,
+        awb: str,
+        *,
+        priority: RequestPriority = RequestPriority.HIGH,
+    ) -> TmsNdrPage: ...
+
+    async def get_shipment(
+        self,
+        awb: str,
+        *,
+        priority: RequestPriority = RequestPriority.HIGH,
+    ) -> TmsShipment: ...
+
+    async def check_pincode(
+        self,
+        pincode: str,
+        *,
+        priority: RequestPriority = RequestPriority.HIGH,
+    ) -> TmsPincodeResult: ...
+
+    async def schedule_reattempt(
+        self,
+        awb: str,
+        *,
+        date_iso: str,
+        slot: str,
+        note: str,
+        idempotency_key: str,
+    ) -> TmsShipment: ...
+
+    async def update_address(
+        self,
+        awb: str,
+        *,
+        line1: str,
+        landmark: str,
+        city: str,
+        pincode: str,
+        idempotency_key: str,
+    ) -> TmsShipment: ...
+
+    async def switch_to_prepaid(
+        self,
+        awb: str,
+        *,
+        idempotency_key: str,
+    ) -> TmsShipment: ...
+
+    async def confirm_rto(
+        self,
+        awb: str,
+        *,
+        reason: str,
+        idempotency_key: str,
+    ) -> TmsShipment: ...
+
+    async def opt_out(
+        self,
+        awb: str,
+        *,
+        idempotency_key: str,
+    ) -> TmsShipment: ...
 
 
 class PriorityRateLimiter:

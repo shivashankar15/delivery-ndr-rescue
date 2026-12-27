@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import get_logger
-from app.integrations.tms_client import RequestPriority, TmsClient, TmsError
+from app.integrations.tms_client import RequestPriority, TmsError, TmsGatewayPort
 from app.services.ndr_ingestion import NdrIngestionService
 
 logger = get_logger(__name__)
@@ -29,7 +29,7 @@ class NdrPoller:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
-        tms_client: TmsClient,
+        tms_client: TmsGatewayPort,
         *,
         per_page: int = 50,
         poll_interval_seconds: int = 20,

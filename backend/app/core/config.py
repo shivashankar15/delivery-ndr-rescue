@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     tms_request_timeout_seconds: float = Field(default=15.0, gt=0)
     tms_max_retries: int = Field(default=5, ge=1)
 
+    tms_gateway_mode: Literal["python", "rust"] = Field(default="python")
+    tms_gateway_url: str = Field(default="http://localhost:8080")
+    gateway_shared_secret: str = Field(default="")
+    tms_gateway_connect_timeout_seconds: float = Field(default=1.5, gt=0)
+    tms_gateway_read_timeout_seconds: float = Field(default=30.0, gt=0)
+    tms_gateway_write_timeout_seconds: float = Field(default=20.0, gt=0)
+
     llm_provider: Literal["gemini", "fallback"] = Field(default="gemini")
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-2.5-flash")
@@ -42,6 +49,8 @@ class Settings(BaseSettings):
     ops_api_key: str = Field(default="")
 
     def validate_production_safety(self) -> None:
+        if self.tms_gateway_mode == "rust" and not self.tms_gateway_url.strip():
+            raise RuntimeError("TMS_GATEWAY_URL must be set when TMS_GATEWAY_MODE=rust")
         if self.app_env.lower() == "production":
             if self.eval_endpoints_enabled:
                 raise RuntimeError("EVAL_ENDPOINTS_ENABLED must be false in production")
@@ -51,6 +60,12 @@ class Settings(BaseSettings):
                 raise RuntimeError("PII_HASH_SALT must be changed from default in production")
             if "*" in self.cors_origins:
                 raise RuntimeError("CORS_ORIGINS cannot contain wildcard '*' in production")
+            if self.tms_gateway_mode == "rust":
+                secret = self.gateway_shared_secret.strip()
+                if len(secret) < 16 or "dev-only" in secret or secret == "changeme":
+                    raise RuntimeError(
+                        "GATEWAY_SHARED_SECRET must be a >=16-char secret in production when TMS_GATEWAY_MODE=rust"
+                    )
 
 
 @lru_cache

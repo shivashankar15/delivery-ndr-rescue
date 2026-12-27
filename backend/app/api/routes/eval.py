@@ -10,7 +10,8 @@ from app.agents.orchestrator import (
 )
 from app.core.config import get_settings
 from app.db.session import get_db_session
-from app.integrations.tms_client import PriorityRateLimiter, TmsClient, TmsError
+from app.integrations.rust_gateway_client import build_tms_client
+from app.integrations.tms_client import PriorityRateLimiter, TmsError
 from app.schemas.eval import (
     EvalMessageItem,
     EvalStartConversationRequest,
@@ -42,12 +43,13 @@ async def start_eval_conversation(
     if poller is not None:
         poller.mark_high_priority_active(True)
 
+    settings = getattr(request.app.state, "settings", None) or get_settings()
     limiter = _get_rate_limiter_for_key(request, payload.tms_api_key)
     client_override = getattr(request.app.state, "eval_tms_client_factory", None)
     tms_client = (
         client_override(payload.tms_api_key, limiter)
         if client_override is not None
-        else TmsClient(payload.tms_api_key, rate_limiter=limiter)
+        else build_tms_client(payload.tms_api_key, rate_limiter=limiter, settings=settings)
     )
 
     try:
@@ -95,7 +97,7 @@ async def post_eval_message(
     tms_client = (
         client_override(tms_key, limiter)
         if client_override is not None
-        else TmsClient(tms_key, rate_limiter=limiter)
+        else build_tms_client(tms_key, rate_limiter=limiter, settings=settings)
     )
 
     try:
