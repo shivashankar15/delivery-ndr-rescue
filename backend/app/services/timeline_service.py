@@ -32,6 +32,8 @@ _AUDIT_TITLE_MAP = {
     "TMS_WRITE_VALIDATION_ERROR": ("TMS validation rejected write", "tms"),
     "TMS_WRITE_AUTH_ERROR": ("TMS authentication rejected write", "tms"),
     "TMS_WRITE_DEFERRED_PRE_SEND": ("TMS write deferred before upstream send", "tms"),
+    "TMS_PREWRITE_DEFERRED_PRE_SEND": ("TMS pre-write check deferred before send", "tms"),
+    "TMS_PREWRITE_DEFERRED_TRANSIENT": ("TMS pre-write check deferred on transient error", "tms"),
     "TMS_WRITE_TRANSIENT_HUMAN_REVIEW": ("TMS write flagged after transient failure", "tms"),
     "TMS_WRITE_AMBIGUOUS_HUMAN_REVIEW": ("Ambiguous TMS failure — flagged for review", "tms"),
     "TMS_WRITE_FLAGGED_HUMAN_REVIEW": ("TMS write flagged for human review", "tms"),

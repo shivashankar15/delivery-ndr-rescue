@@ -78,7 +78,11 @@ class OutboxService:
                     AuditLog.entity_type == "shipment",
                     AuditLog.entity_id == awb,
                     AuditLog.event_type.in_(
-                        ["TMS_PREWRITE_DEFERRED_PRE_SEND", "TMS_WRITE_DEFERRED_PRE_SEND"]
+                        [
+                            "TMS_PREWRITE_DEFERRED_PRE_SEND",
+                            "TMS_PREWRITE_DEFERRED_TRANSIENT",
+                            "TMS_WRITE_DEFERRED_PRE_SEND",
+                        ]
                     ),
                 )
             )
@@ -99,7 +103,7 @@ class OutboxService:
         op_identity: str,
         actor: str,
         event_type: str,
-        exc: TmsGatewayPreSendError | TmsRateLimitError,
+        exc: TmsError,
         rollback_attempt: bool,
     ) -> TmsWriteOutbox:
         if rollback_attempt:
@@ -116,7 +120,12 @@ class OutboxService:
         )
         outbox.last_http_status = exc.status_code
         outbox.last_error = str(exc)
-        delay_secs = exc.retry_after_seconds if exc.retry_after_seconds else 5
+        # Preserve upstream Retry-After without shortening; otherwise progressive backoff (5s..25s).
+        delay_secs = (
+            exc.retry_after_seconds
+            if exc.retry_after_seconds
+            else min(60, 5 * deferral_count)
+        )
         outbox.next_retry_at = None if exhausted else utc_now() + timedelta(seconds=delay_secs)
         self.session.add(
             AuditLog(
@@ -380,7 +389,69 @@ class OutboxService:
                     )
                     return outbox, None
 
+                except (TmsAuthError, TmsValidationError) as exc:
+                    logger.warning(
+                        "Pre-write GET /shipments rejected by non-retryable auth/validation error",
+                        extra={
+                            "extra_fields": {
+                                "awb": awb,
+                                "error_code": exc.error_code,
+                                "status_code": exc.status_code,
+                            }
+                        },
+                    )
+                    outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                    outbox.last_http_status = exc.status_code
+                    outbox.last_error = f"Pre-write shipment check failed: {exc}"
+                    await self.session.commit()
+                    return outbox, None
+
+                except TmsTransientError as exc:
+                    if exc.retryable:
+                        logger.warning(
+                            "Pre-write GET /shipments deferred on retryable transient read failure",
+                            extra={
+                                "extra_fields": {
+                                    "awb": awb,
+                                    "error_code": exc.error_code,
+                                    "status_code": exc.status_code,
+                                }
+                            },
+                        )
+                        await self._defer_presend(
+                            outbox=outbox,
+                            awb=awb,
+                            action_type=action_type,
+                            op_identity=op_identity,
+                            actor=actor,
+                            event_type="TMS_PREWRITE_DEFERRED_TRANSIENT",
+                            exc=exc,
+                            rollback_attempt=False,
+                        )
+                        return outbox, None
+                    outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                    outbox.last_http_status = exc.status_code
+                    outbox.last_error = f"Pre-write shipment check failed: {exc}"
+                    await self.session.commit()
+                    return outbox, None
+
                 except TmsError as exc:
+                    if exc.retryable:
+                        logger.warning(
+                            "Pre-write GET /shipments deferred on retryable TMS error",
+                            extra={"extra_fields": {"awb": awb, "error_code": exc.error_code}},
+                        )
+                        await self._defer_presend(
+                            outbox=outbox,
+                            awb=awb,
+                            action_type=action_type,
+                            op_identity=op_identity,
+                            actor=actor,
+                            event_type="TMS_PREWRITE_DEFERRED_TRANSIENT",
+                            exc=exc,
+                            rollback_attempt=False,
+                        )
+                        return outbox, None
                     logger.warning(
                         "Pre-write GET /shipments check failed; flagging for review",
                         extra={"extra_fields": {"awb": awb, "error": str(exc)}},
@@ -523,22 +594,31 @@ class OutboxService:
     ) -> tuple[TmsWriteOutbox, TmsShipment | None]:
         try:
             reconciled = await self.tms_client.get_shipment(awb)
-        except (TmsGatewayPreSendError, TmsRateLimitError) as get_exc:
-            if outbox.status == OutboxStatus.PENDING.value and outbox.attempts == 0:
+        except (TmsGatewayPreSendError, TmsRateLimitError, TmsTransientError) as get_exc:
+            if (
+                outbox.status == OutboxStatus.PENDING.value
+                and outbox.attempts == 0
+                and get_exc.retryable
+            ):
                 await self._defer_presend(
                     outbox=outbox,
                     awb=awb,
                     action_type=action_type,
                     op_identity=outbox.operation_identity,
                     actor=actor,
-                    event_type="TMS_PREWRITE_DEFERRED_PRE_SEND",
+                    event_type=(
+                        "TMS_PREWRITE_DEFERRED_TRANSIENT"
+                        if isinstance(get_exc, TmsTransientError)
+                        and not isinstance(get_exc, TmsGatewayPreSendError)
+                        else "TMS_PREWRITE_DEFERRED_PRE_SEND"
+                    ),
                     exc=get_exc,
                     rollback_attempt=False,
                 )
                 return outbox, None
             outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
             outbox.last_http_status = get_exc.status_code
-            outbox.last_error = f"{original_error}; reconciliation GET deferred: {get_exc}"
+            outbox.last_error = f"{original_error}; reconciliation GET failed: {get_exc}"
             self.session.add(
                 AuditLog(
                     entity_type="shipment",

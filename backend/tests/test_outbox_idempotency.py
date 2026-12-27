@@ -576,3 +576,213 @@ async def test_repeated_presend_failures_preserve_retry_budget_for_ambiguous_rec
                 assert ob_cap.status == OutboxStatus.PENDING.value
             else:
                 assert ob_cap.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value
+
+
+@respx.mock
+async def test_prewrite_transient_5xx_defers_safely_and_preserves_budget_while_validation_escalates(
+    db_session: AsyncSession,
+) -> None:
+    from app.integrations.rust_gateway_client import RustGatewayTmsClient
+    from app.models import AuditLog
+
+    await _seed_shipment(db_session, "DLV700")
+    await _seed_shipment(db_session, "DLV701")
+    await _seed_shipment(db_session, "DLV702")
+    await _seed_shipment(db_session, "DLV703")
+    gw_url = "http://tms-gateway.test:8080"
+
+    # Case A: Pre-write GET returns retryable 502 then 504 TRANSIENT_READ, then 200 NDR -> POST succeeds!
+    respx.get(f"{gw_url}/internal/v1/shipments/DLV700").mock(
+        side_effect=[
+            httpx.Response(
+                502,
+                json={
+                    "error": {
+                        "category": "TRANSIENT_READ",
+                        "code": "UPSTREAM_5XX",
+                        "message": "Upstream 502 on GET",
+                        "upstream_status": 502,
+                        "pre_send": False,
+                        "retryable": True,
+                        "retry_after_seconds": None,
+                    }
+                },
+            ),
+            httpx.Response(
+                504,
+                json={
+                    "error": {
+                        "category": "TRANSIENT_READ",
+                        "code": "READ_TIMEOUT",
+                        "message": "Upstream 504 on GET",
+                        "upstream_status": 504,
+                        "pre_send": False,
+                        "retryable": True,
+                        "retry_after_seconds": None,
+                    }
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "awb": "DLV700",
+                    "status": "NDR",
+                    "payment_mode": "COD",
+                    "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                    "next_attempt": None,
+                    "opted_out": False,
+                    "timeline": [],
+                },
+            ),
+        ]
+    )
+    post_700 = respx.post(f"{gw_url}/internal/v1/shipments/DLV700/reattempt").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "awb": "DLV700",
+                "status": "REATTEMPT_SCHEDULED",
+                "payment_mode": "COD",
+                "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                "next_attempt": {"date": "2026-12-28", "slot": "morning"},
+                "opted_out": False,
+            },
+        )
+    )
+
+    # Case C: Non-retryable validation failure on pre-write GET -> escalates immediately
+    respx.get(f"{gw_url}/internal/v1/shipments/DLV702").mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "category": "VALIDATION",
+                    "code": "BAD_REQUEST",
+                    "message": "Invalid shipment state query",
+                    "upstream_status": 400,
+                    "pre_send": False,
+                    "retryable": False,
+                    "retry_after_seconds": None,
+                }
+            },
+        )
+    )
+
+    # Case D: Existing conflicting reattempt still escalates & blocks duplicate write
+    respx.get(f"{gw_url}/internal/v1/shipments/DLV703").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "awb": "DLV703",
+                "status": "REATTEMPT_SCHEDULED",
+                "payment_mode": "COD",
+                "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                "next_attempt": {"date": "2026-12-29", "slot": "afternoon"},
+                "opted_out": False,
+                "timeline": [{"at": "2026-12-27T08:00:00Z", "event": "REATTEMPT_SCHEDULED"}],
+            },
+        )
+    )
+
+    async with RustGatewayTmsClient("key-1", gateway_url=gw_url, shared_secret="sec-1") as client:
+        svc = OutboxService(db_session, client)
+
+        # Transient 502 on pre-write GET -> PENDING, attempts == 0, next_retry_at set
+        ob1, s1 = await svc.execute_write(
+            awb="DLV700",
+            ndr_id="NDR700",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s1 is None
+        assert ob1.status == OutboxStatus.PENDING.value
+        assert ob1.attempts == 0
+        assert ob1.last_http_status == 502
+        assert ob1.next_retry_at is not None
+        key_saved = ob1.idempotency_key
+        t1 = ob1.next_retry_at
+
+        # Second transient 504 -> still PENDING, exact same idempotency_key, attempts == 0, progressive delay
+        ob2, s2 = await svc.execute_write(
+            awb="DLV700",
+            ndr_id="NDR700",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s2 is None
+        assert ob2.status == OutboxStatus.PENDING.value
+        assert ob2.attempts == 0
+        assert ob2.last_http_status == 504
+        assert ob2.idempotency_key == key_saved
+        assert ob2.next_retry_at is not None and ob2.next_retry_at >= t1
+        assert post_700.call_count == 0
+
+        # Third try sees NDR -> sends reattempt with exact same idempotency_key -> SUCCEEDED (attempts == 1)
+        ob3, s3 = await svc.execute_write(
+            awb="DLV700",
+            ndr_id="NDR700",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert ob3.status == OutboxStatus.SUCCEEDED.value
+        assert ob3.attempts == 1
+        assert ob3.idempotency_key == key_saved
+        assert s3 is not None and s3.status == "REATTEMPT_SCHEDULED"
+        assert post_700.call_count == 1
+        assert post_700.calls[0].request.headers["idempotency-key"] == key_saved
+
+        logs_700 = (
+            await db_session.execute(select(AuditLog).where(AuditLog.entity_id == "DLV700"))
+        ).scalars().all()
+        assert any(l.event_type == "TMS_PREWRITE_DEFERRED_TRANSIENT" for l in logs_700)
+
+        # Case C: Non-retryable validation failure escalates immediately
+        ob_val, s_val = await svc.execute_write(
+            awb="DLV702",
+            ndr_id="NDR702",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s_val is None
+        assert ob_val.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value
+
+        # Case D: Conflicting reattempt blocks duplicate write
+        ob_dup, _ = await svc.execute_write(
+            awb="DLV703",
+            ndr_id="NDR703",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert ob_dup.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value
+
+    # Case B: Python TmsClient retryable 500 on pre-write GET also defers safely instead of escalating!
+    respx.get("https://tms.example/v1/shipments/DLV701").mock(
+        return_value=httpx.Response(500, json={"error": {"code": "TEMP_ERR", "message": "upstream 500"}})
+    )
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    async with TmsClient(
+        "test-key",
+        base_url="https://tms.example",
+        rate_limiter=PriorityRateLimiter(rate_per_minute=100),
+        max_retries=1,
+        sleeper=no_sleep,
+    ) as py_client:
+        ob_py, s_py = await OutboxService(db_session, py_client).execute_write(
+            awb="DLV701",
+            ndr_id="NDR701",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s_py is None
+        assert ob_py.status == OutboxStatus.PENDING.value
+        assert ob_py.attempts == 0
+        assert ob_py.last_http_status == 500

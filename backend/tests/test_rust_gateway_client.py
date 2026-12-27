@@ -856,3 +856,170 @@ async def test_backend_startup_and_poller_do_not_call_tms_before_gateway_ready(t
         assert stats2.pages_fetched == 1
         assert ndr_route.call_count == 1
 
+
+@respx.mock
+async def test_deferred_startup_recovery_runs_with_poller_disabled(tmp_path) -> None:
+    import time
+    from fastapi.testclient import TestClient
+
+    from app.db.base import Base
+    from app.db.session import create_engine_and_sessionmaker
+    from app.main import create_app
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'rec_nopoll.db'}"
+    engine, session_factory = create_engine_and_sessionmaker(db_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with session_factory() as s:
+        await _seed_shipment(s, "DLV_NOPOLL")
+        s.add(
+            TmsWriteOutbox(
+                awb="DLV_NOPOLL",
+                ndr_id="NDR_NOPOLL",
+                action_type="reattempt",
+                operation_identity="DLV_NOPOLL:NDR_NOPOLL:reattempt",
+                idempotency_key="22222222-2222-5222-8222-222222222222",
+                payload_json={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+                status=OutboxStatus.PENDING.value,
+                attempts=0,
+            )
+        )
+        await s.commit()
+    await engine.dispose()
+
+    gw_url = "http://tms-gateway.nopoll:8080"
+    gw_is_ready = False
+
+    def _readyz(_req: httpx.Request) -> httpx.Response:
+        if gw_is_ready:
+            return httpx.Response(200, json={"status": "ready"})
+        return httpx.Response(503, json={"status": "draining"})
+
+    respx.get(f"{gw_url}/readyz").mock(side_effect=_readyz)
+    get_shp = respx.get(f"{gw_url}/internal/v1/shipments/DLV_NOPOLL").mock(
+        return_value=httpx.Response(
+            200,
+            json=_shipment_json(
+                "DLV_NOPOLL",
+                "REATTEMPT_SCHEDULED",
+                next_attempt={"date": "2026-12-28", "slot": "morning"},
+            ),
+        )
+    )
+
+    settings = Settings(
+        app_env="test",
+        ndr_poller_enabled=False,
+        reminder_worker_enabled=False,
+        database_url=db_url,
+        tms_api_key="key-nopoll",
+        tms_gateway_mode="rust",
+        tms_gateway_url=gw_url,
+        gateway_shared_secret="secret-nopoll-1234",
+    )
+    app = create_app(custom_settings=settings)
+    with TestClient(app) as client:
+        # Process liveness /healthz stays 200 OK while gateway /readyz is 503;
+        # zero TMS requests are sent and deferred recovery waits.
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 503
+        assert app.state.startup_recovery_done is False
+        assert get_shp.call_count == 0
+
+        # Gateway becomes ready; lifecycle recovery task executes automatically even with poller disabled
+        gw_is_ready = True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not app.state.startup_recovery_done:
+            time.sleep(0.05)
+
+        assert app.state.startup_recovery_done is True
+        assert app.state.recovery_runs == 1
+        assert get_shp.call_count == 1
+        assert client.get("/readyz").status_code == 200
+
+    # Verify DB record persisted as SUCCEEDED with original Idempotency-Key intact
+    _, verify_factory = create_engine_and_sessionmaker(db_url)
+    async with verify_factory() as vs:
+        row = (
+            await vs.execute(select(TmsWriteOutbox).where(TmsWriteOutbox.awb == "DLV_NOPOLL"))
+        ).scalar_one()
+        assert row.status == OutboxStatus.SUCCEEDED.value
+        assert row.idempotency_key == "22222222-2222-5222-8222-222222222222"
+
+
+@respx.mock
+async def test_deferred_startup_recovery_single_execution_with_poller_enabled(tmp_path) -> None:
+    import time
+    from fastapi.testclient import TestClient
+
+    from app.db.base import Base
+    from app.db.session import create_engine_and_sessionmaker
+    from app.main import create_app
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'rec_poll.db'}"
+    engine, session_factory = create_engine_and_sessionmaker(db_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with session_factory() as s:
+        await _seed_shipment(s, "DLV_POLLREC")
+        s.add(
+            TmsWriteOutbox(
+                awb="DLV_POLLREC",
+                ndr_id="NDR_POLLREC",
+                action_type="rto",
+                operation_identity="DLV_POLLREC:NDR_POLLREC:rto",
+                idempotency_key="33333333-3333-5333-8333-333333333333",
+                payload_json={"reason": "Customer refused"},
+                status=OutboxStatus.PENDING.value,
+                attempts=1,
+            )
+        )
+        await s.commit()
+    await engine.dispose()
+
+    gw_url = "http://tms-gateway.withpoll:8080"
+    gw_is_ready = False
+
+    def _readyz(_req: httpx.Request) -> httpx.Response:
+        if gw_is_ready:
+            return httpx.Response(200, json={"status": "ready"})
+        return httpx.Response(503, json={"status": "draining"})
+
+    respx.get(f"{gw_url}/readyz").mock(side_effect=_readyz)
+    get_shp = respx.get(f"{gw_url}/internal/v1/shipments/DLV_POLLREC").mock(
+        return_value=httpx.Response(200, json=_shipment_json("DLV_POLLREC", "RTO_CONFIRMED"))
+    )
+    respx.get(
+        f"{gw_url}/internal/v1/ndr",
+        params={"status": "open", "page": "1", "per_page": "50"},
+    ).mock(return_value=httpx.Response(200, json={"data": [], "page": 1, "per_page": 50, "total": 0, "next_page": None}))
+
+    settings = Settings(
+        app_env="test",
+        ndr_poller_enabled=True,
+        ndr_poll_interval_seconds=5,
+        reminder_worker_enabled=False,
+        database_url=db_url,
+        tms_api_key="key-withpoll",
+        tms_gateway_mode="rust",
+        tms_gateway_url=gw_url,
+        gateway_shared_secret="secret-withpoll-1234",
+    )
+    app = create_app(custom_settings=settings)
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert get_shp.call_count == 0
+        assert app.state.startup_recovery_done is False
+
+        gw_is_ready = True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not app.state.startup_recovery_done:
+            time.sleep(0.05)
+        time.sleep(0.3)
+
+        assert app.state.startup_recovery_done is True
+        # Lock + startup_recovery_done guarantees recovery runs strictly once
+        assert app.state.recovery_runs == 1
+        assert get_shp.call_count == 1
+
+

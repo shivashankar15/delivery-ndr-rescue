@@ -10,8 +10,8 @@ from app.api.routes import ops as ops_routes
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import AsyncSessionLocal, create_engine_and_sessionmaker
-from app.integrations.tms_client import PriorityRateLimiter, TmsGatewayPort
 from app.integrations.rust_gateway_client import build_tms_client, check_gateway_ready
+from app.integrations.tms_client import PriorityRateLimiter, TmsGatewayPort
 from app.services.outbox_service import OutboxService
 from app.workers.ndr_poller import NdrPoller
 from app.workers.reminder_worker import ReminderWorker
@@ -32,30 +32,15 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         app.state.eval_tms_keys = {}
         app.state.ndr_poller = None
         app.state.reminder_worker = None
+        app.state.startup_recovery_done = False
+        app.state.recovery_runs = 0
+
         poller_task: asyncio.Task[None] | None = None
         reminder_task: asyncio.Task[None] | None = None
+        recovery_task: asyncio.Task[None] | None = None
         poller_client: TmsGatewayPort | None = None
-
-        startup_recovery_done = False
-
-        async def _run_startup_recovery() -> None:
-            nonlocal startup_recovery_done
-            if startup_recovery_done or not settings.tms_api_key:
-                return
-            limiter = app.state.tms_rate_limiters[settings.tms_api_key]
-            recovery_client = build_tms_client(
-                settings.tms_api_key, rate_limiter=limiter, settings=settings
-            )
-            try:
-                async with (app_session_factory if custom_settings is not None else AsyncSessionLocal)() as rec_session:
-                    recovered = await OutboxService(rec_session, recovery_client).reconcile_pending_outbox()
-                    startup_recovery_done = True
-                    if recovered:
-                        logger.info("Startup outbox recovery reconciled items", extra={"extra_fields": {"count": recovered}})
-            except Exception as exc:
-                logger.warning("Startup outbox recovery deferred", extra={"extra_fields": {"error_type": type(exc).__name__}})
-            finally:
-                await recovery_client.close()
+        recovery_stop_event = asyncio.Event()
+        recovery_lock = asyncio.Lock()
 
         async def _gateway_ready() -> bool:
             if settings.tms_gateway_mode != "rust":
@@ -65,6 +50,60 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 timeout_seconds=settings.tms_gateway_connect_timeout_seconds,
             )
 
+        async def _run_startup_recovery() -> None:
+            if not settings.tms_api_key:
+                return
+            async with recovery_lock:
+                if app.state.startup_recovery_done:
+                    return
+                if settings.tms_gateway_mode == "rust" and not await _gateway_ready():
+                    return
+                limiter = app.state.tms_rate_limiters[settings.tms_api_key]
+                recovery_client = build_tms_client(
+                    settings.tms_api_key, rate_limiter=limiter, settings=settings
+                )
+                try:
+                    async with (
+                        app_session_factory if custom_settings is not None else AsyncSessionLocal
+                    )() as rec_session:
+                        recovered = await OutboxService(
+                            rec_session, recovery_client
+                        ).reconcile_pending_outbox()
+                        app.state.startup_recovery_done = True
+                        app.state.recovery_runs += 1
+                        if recovered:
+                            logger.info(
+                                "Startup outbox recovery reconciled items",
+                                extra={"extra_fields": {"count": recovered}},
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "Startup outbox recovery deferred",
+                        extra={"extra_fields": {"error_type": type(exc).__name__}},
+                    )
+                finally:
+                    await recovery_client.close()
+
+        async def _wait_and_recover_loop() -> None:
+            retry_interval = getattr(app.state, "recovery_poll_interval_seconds", None)
+            if not isinstance(retry_interval, (int, float)) or retry_interval <= 0:
+                retry_interval = (
+                    0.2
+                    if settings.app_env.lower() == "test"
+                    else min(2.0, float(settings.ndr_poll_interval_seconds))
+                )
+            while not recovery_stop_event.is_set() and not app.state.startup_recovery_done:
+                if await _gateway_ready():
+                    await _run_startup_recovery()
+                    if app.state.startup_recovery_done:
+                        break
+                try:
+                    await asyncio.wait_for(
+                        recovery_stop_event.wait(), timeout=float(retry_interval)
+                    )
+                except asyncio.TimeoutError:
+                    continue
+
         if settings.tms_api_key:
             limiter = PriorityRateLimiter(rate_per_minute=settings.tms_rate_limit_per_minute)
             app.state.tms_rate_limiters[settings.tms_api_key] = limiter
@@ -72,8 +111,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 await _run_startup_recovery()
             else:
                 logger.info(
-                    "Rust TMS gateway not ready during backend startup; deferring TMS recovery until /readyz is 200 OK"
+                    "Rust TMS gateway not ready during backend startup; launching deferred recovery task"
                 )
+            if not app.state.startup_recovery_done and not recovery_stop_event.is_set():
+                recovery_task = asyncio.create_task(_wait_and_recover_loop())
 
         if settings.ndr_poller_enabled and settings.tms_api_key:
             limiter = app.state.tms_rate_limiters[settings.tms_api_key]
@@ -85,7 +126,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 poller_client,
                 poll_interval_seconds=settings.ndr_poll_interval_seconds,
                 readiness_check=_gateway_ready if settings.tms_gateway_mode == "rust" else None,
-                on_gateway_ready=_run_startup_recovery if settings.tms_gateway_mode == "rust" else None,
+                on_gateway_ready=_run_startup_recovery
+                if settings.tms_gateway_mode == "rust"
+                else None,
             )
             app.state.ndr_poller = poller
             poller_task = asyncio.create_task(poller.run_forever())
@@ -102,11 +145,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            recovery_stop_event.set()
             if app.state.ndr_poller is not None:
                 app.state.ndr_poller.request_stop()
             if app.state.reminder_worker is not None:
                 app.state.reminder_worker.request_stop()
-            for task in (poller_task, reminder_task):
+            for task in (recovery_task, poller_task, reminder_task):
                 if task is not None:
                     task.cancel()
                     try:
