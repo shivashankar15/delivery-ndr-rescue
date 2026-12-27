@@ -132,11 +132,13 @@ impl InMemoryRateLimiter {
             if let Some(snapshot) = read_snapshot(path) {
                 if now_unix_ms >= snapshot.saved_at_unix_ms {
                     let elapsed_ms = now_unix_ms - snapshot.saved_at_unix_ms;
+                    let mut retained_tenants = HashMap::new();
                     for (tenant_hash, tstate) in snapshot.tenants {
                         let mut bucket = TenantBucket {
                             last_seen: Some(now_mono),
                             ..Default::default()
                         };
+                        let mut retained_ages = Vec::new();
                         for age_ms in tstate.timestamp_ages_ms {
                             let total_age = age_ms.saturating_add(elapsed_ms);
                             if total_age < window.as_millis() as u64 {
@@ -144,25 +146,37 @@ impl InMemoryRateLimiter {
                                     now_mono.checked_sub(Duration::from_millis(total_age))
                                 {
                                     bucket.timestamps.push_back(ts);
+                                    retained_ages.push(total_age);
                                 }
                             }
                         }
-                        if tstate.paused_remaining_ms > elapsed_ms {
+                        let retained_paused_ms = if tstate.paused_remaining_ms > elapsed_ms {
                             let rem = tstate.paused_remaining_ms - elapsed_ms;
                             bucket.paused_until = Some(now_mono + Duration::from_millis(rem));
-                        }
+                            rem
+                        } else {
+                            0
+                        };
                         if !bucket.timestamps.is_empty() || bucket.paused_until.is_some() {
+                            retained_tenants.insert(
+                                tenant_hash.clone(),
+                                PersistedTenantState {
+                                    timestamp_ages_ms: retained_ages,
+                                    paused_remaining_ms: retained_paused_ms,
+                                },
+                            );
                             buckets.insert(tenant_hash, Arc::new(Mutex::new(bucket)));
                         }
                     }
 
                     if snapshot.clean_shutdown {
                         quarantine_until = None;
-                        // Mark disk snapshot dirty so an abrupt crash later triggers quarantine on next boot.
+                        // Mark disk snapshot dirty while keeping active cooldowns/windows intact
+                        // so a crash shortly after reboot preserves 429 delays AND enforces quarantine.
                         let dirty = RateLimitSnapshot {
                             saved_at_unix_ms: now_unix_ms,
                             clean_shutdown: false,
-                            tenants: HashMap::new(),
+                            tenants: retained_tenants,
                         };
                         let _ = write_snapshot_atomic(path, &dirty);
                     }

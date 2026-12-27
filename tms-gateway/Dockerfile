@@ -1,18 +1,20 @@
-FROM rust:1.83-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 
 WORKDIR /app
 
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs
-RUN cargo build --release && rm -rf src target/release/deps/tms_gateway*
+RUN cargo build --release --locked && rm -rf src target/release/deps/tms_gateway*
 
 COPY src ./src
-RUN cargo build --release --locked || cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home appuser
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home appuser \
+    && mkdir -p /var/lib/tms-gateway \
+    && chown -R appuser:appuser /var/lib/tms-gateway
 
 WORKDIR /app
 

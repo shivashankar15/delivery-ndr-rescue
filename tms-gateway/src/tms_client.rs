@@ -35,6 +35,13 @@ impl UpstreamTelemetry {
         }
     }
 
+    pub fn record_rate_limit(&self) {
+        self.last_status.store(429, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_event_at.try_lock() {
+            *guard = Some(Utc::now().to_rfc3339());
+        }
+    }
+
     pub fn record_server_failure(&self, status: Option<u16>) {
         self.consecutive_5xx.fetch_add(1, Ordering::Relaxed);
         if let Some(code) = status {
@@ -444,6 +451,7 @@ impl TmsUpstreamClient {
                 .record_upstream_attempt(route_label, status_u16, attempt_elapsed);
 
             if status == StatusCode::TOO_MANY_REQUESTS {
+                self.telemetry.record_rate_limit();
                 let retry_after = parse_retry_after(resp.headers());
                 self.rate_limiter
                     .notify_rate_limited(&tenant_hash, retry_after)

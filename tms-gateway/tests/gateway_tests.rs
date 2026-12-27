@@ -988,3 +988,85 @@ fn test_error_envelope_serialization_and_retry_after_http_date() {
     let parsed_date = parse_retry_after(&hdrs);
     assert!(parsed_date >= Duration::from_secs(40));
 }
+
+#[tokio::test]
+async fn test_safe_json_rejects_malformed_body_without_pii_echo() {
+    let state = AppState::build(settings_from(&base_env("http://127.0.0.1:9999"))).unwrap();
+    let app = build_router(state);
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/v1/shipments/DLV_JSON/address")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-gateway-token", "primary-gateway-secret-12345")
+                .header("x-tms-api-key", "tenant-json")
+                .header("idempotency-key", "idem-bad-body")
+                .body(Body::from(
+                    r#"{"line1": "Private Street 9876543210", "pincode": 560038"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body_bytes = axum::body::to_bytes(res.into_body(), 1024 * 16)
+        .await
+        .unwrap();
+    let err: ErrorEnvelope = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(err.error.code, "INVALID_REQUEST_BODY");
+    assert!(err.error.pre_send);
+    let raw = String::from_utf8_lossy(&body_bytes);
+    assert!(!raw.contains("Private Street"));
+    assert!(!raw.contains("9876543210"));
+}
+
+#[tokio::test]
+async fn test_clean_boot_preserves_429_cooldown_across_subsequent_crash() {
+    let snap_file = NamedTempFile::new().unwrap();
+    let snap_path = snap_file.path().to_path_buf();
+    let notify = Notify::new();
+
+    {
+        let first = InMemoryRateLimiter::new(
+            25,
+            3,
+            Duration::from_secs(0),
+            Duration::from_secs(300),
+            Some(snap_path.clone()),
+        );
+        first
+            .notify_rate_limited("tenant-crash", Duration::from_secs(90))
+            .await;
+        first.persist_snapshot(true).await.unwrap();
+    }
+
+    // Boot 2: clean shutdown lifts quarantine and marks disk snapshot dirty WHILE keeping cooldowns.
+    let _second = InMemoryRateLimiter::new(
+        25,
+        3,
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+        Some(snap_path.clone()),
+    );
+    drop(_second); // Simulate uncoordinated crash without persist_snapshot(true)
+
+    // Boot 3 after crash: both startup quarantine (60s) AND remaining 90s cooldown must survive!
+    let third = InMemoryRateLimiter::new(
+        25,
+        3,
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+        Some(snap_path),
+    );
+    assert!(third.quarantine_remaining().await.is_some());
+    assert_eq!(third.active_cooldown_tenants().await, 1);
+
+    let dl = RequestDeadline::from_duration(Duration::from_secs(5));
+    let blocked = third
+        .acquire("tenant-crash", RequestPriority::High, &dl, &notify)
+        .await
+        .unwrap_err();
+    assert!(matches!(blocked, RateLimitBlock::StartupQuarantine { .. }));
+}

@@ -1,10 +1,37 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+/// Custom JSON extractor that maps deserialization failures to structured PII-safe `ErrorEnvelope`
+/// without echoing raw request body fragments (such as addresses or phone numbers).
+pub struct SafeJson<T>(pub T);
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for SafeJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = GatewayError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(_) => Err(GatewayError::validation(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST_BODY",
+                "Invalid JSON request payload",
+                None,
+                true,
+            )),
+        }
+    }
+}
 
 use crate::auth::extract_tms_api_key;
 use crate::deadline::RequestDeadline;
@@ -323,7 +350,7 @@ pub async fn post_reattempt(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(awb): Path<String>,
-    Json(payload): Json<ReattemptRequest>,
+    SafeJson(payload): SafeJson<ReattemptRequest>,
 ) -> Result<Json<crate::models::TmsShipment>, GatewayError> {
     let body = serde_json::json!({
         "date": payload.date,
@@ -345,7 +372,7 @@ pub async fn post_address(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(awb): Path<String>,
-    Json(payload): Json<AddressUpdateRequest>,
+    SafeJson(payload): SafeJson<AddressUpdateRequest>,
 ) -> Result<Json<crate::models::TmsShipment>, GatewayError> {
     let body = serde_json::json!({
         "line1": payload.line1,
@@ -368,7 +395,7 @@ pub async fn post_payment_mode(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(awb): Path<String>,
-    Json(payload): Json<PaymentModeRequest>,
+    SafeJson(payload): SafeJson<PaymentModeRequest>,
 ) -> Result<Json<crate::models::TmsShipment>, GatewayError> {
     let body = serde_json::json!({ "mode": payload.mode });
     handle_write(
@@ -386,7 +413,7 @@ pub async fn post_rto(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(awb): Path<String>,
-    Json(payload): Json<RtoConfirmRequest>,
+    SafeJson(payload): SafeJson<RtoConfirmRequest>,
 ) -> Result<Json<crate::models::TmsShipment>, GatewayError> {
     let body = serde_json::json!({ "reason": payload.reason });
     handle_write(
@@ -404,7 +431,7 @@ pub async fn post_opt_out(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(awb): Path<String>,
-    body: Option<Json<OptOutRequest>>,
+    body: Option<SafeJson<OptOutRequest>>,
 ) -> Result<Json<crate::models::TmsShipment>, GatewayError> {
     let _ = body;
     handle_write(
