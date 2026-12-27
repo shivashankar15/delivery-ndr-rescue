@@ -1,33 +1,41 @@
 # System Architecture — Dellivery NDR Rescue Agent
 
 ## Overview
-The system separates deterministic logistics/compliance business logic from AI NLU/NLG orchestration and resilient TMS integration:
+Dellivery NDR Rescue uses an incremental **hybrid Python + Rust architecture** that keeps all domain logic, AI orchestration, and persistence in Python FastAPI while isolating outbound TMS HTTP communication, priority rate limiting, and upstream failure boundaries inside a stateless Rust (`Axum`) gateway (`tms-gateway`):
 
 ```
-+-----------------------+       +----------------------------------+
-|  Next.js Ops Console  | <---> |  FastAPI Backend (app/)          |
-|  (TypeScript/React)   |       |  - Eval API (/api/eval/...)      |
-+-----------------------+       |  - Ops API / Health (/healthz)   |
-                                |  - Agent Orchestrator (agents/)  |
-                                |  - Outbox + Poller (services/)   |
-                                +---------+--------------+---------+
-                                          |              |
-                          +---------------+              +----------------+
-                          v                              v                |
-                +-------------------+          +-------------------+      |
-                |  PostgreSQL 16    |          |   Gemini API      |      |
-                |  (7 core tables)  |          |  (PII-scrubbed)   |      |
-                +-------------------+          +-------------------+      |
-                                                                          v
-                                                               +---------------------+
-                                                               | Dellivery TMS API   |
-                                                               | (25 rpm token-bucket|
-                                                               |  + idempotency)     |
-                                                               +---------------------+
++-----------------------+       +----------------------------------------+       +--------------------------+
+|  Next.js Ops Console  | <---> |  Python FastAPI Backend (backend/app/) | <---> | PostgreSQL 16 / SQLite   |
+|  (TypeScript/React)   |       |  - /api/eval/* & /api/ops/* & /readyz  |       | (8 core tables + outbox) |
++-----------------------+       |  - ConversationOrchestrator & Policy   |       +--------------------------+
+                                |  - Gemini NLU / Deterministic Fallback |
+                                |  - OutboxService, NdrPoller, Reminders |
+                                +----+------------------------------+----+
+                                     |                              |
+             TMS_GATEWAY_MODE=python |                              | TMS_GATEWAY_MODE=rust
+             (Direct HTTPX Fallback) |                              v
+                                     |           +-------------------------------------+
+                                     |           | Rust TMS Gateway (tms-gateway/)     |
+                                     |           | - Dual-secret X-Gateway-Token auth  |
+                                     |           | - 25 rpm priority limiter + 60s     |
+                                     |           |   startup quarantine / snapshots    |
+                                     |           | - Zero 5xx write retries; unbounded |
+                                     |           |   Retry-After; hashed-AWB logs      |
+                                     |           +------------------+------------------+
+                                     |                              |
+                                     +------------->+---------------+
+                                                    v
+                                         +---------------------+
+                                         | Dellivery TMS API   |
+                                         | (30 rpm, 429, 5xx)  |
+                                         +---------------------+
 ```
 
 ## Core Design Principles
-1. **Idempotent Write Outbox & Reconciliation:** Every TMS mutation is persisted in `tms_write_outbox` with a deterministic `Idempotency-Key` before execution. On timeout or ambiguous failure, the service reconciles shipment state/timeline via `GET /v1/shipments/{awb}` and flags `NEEDS_HUMAN_REVIEW` if unresolved—never inventing a new idempotency key for a retry.
-2. **Priority Rate-Limit Sharing:** A shared async token bucket targets 25 req/min (below the 30 req/min limit) with priority queues so live evaluation/customer write-backs preempt background NDR polling.
+1. **Idempotent Write Outbox & Reconciliation:** Python `OutboxService` persists every TMS mutation in `tms_write_outbox` with a deterministic UUIDv5 `Idempotency-Key` before execution. Rust passes `Idempotency-Key` verbatim, **never retries writes after `5xx`**, and distinguishes pre-send failures (`GATEWAY_DRAINING`, `STARTUP_QUARANTINE`, `RATE_LIMITED`, connect failures) from post-send `AMBIGUOUS_WRITE` so Python reconciles cleanly via `GET /v1/shipments/{awb}`.
+2. **Priority Rate-Limit Coordination & Startup Safety:** `tms-gateway` targets `25 req/min` per tenant (`sha256(X-TMS-API-Key)`), reserving `3` slots for `HIGH`-priority customer actions over `LOW` background polling, honoring upstream `Retry-After` without shortening delays, keeping `WRITE_RETRY_ON_429=false` by default, and enforcing `60s` startup quarantine or persistent snapshot recovery across restarts.
 3. **Open-NDR Drift Protection:** `POST /address`, `POST /payment-mode`, and `POST /opt-out` leave `GET /v1/ndr` `status="open"`. Local `conversations` and `opt_outs` tables ensure resolved/opted-out shipments are never re-messaged.
-4. **PII-Conscious Logging & Prompts:** Phone numbers and full addresses are scrubbed by a logging filter and omitted from third-party LLM prompts.
+4. **Readiness Independence:** Neither Rust `/readyz` nor Python `/readyz` returns `503` solely due to a temporary upstream TMS outage.
+5. **PII-Conscious Logging & Prompts:** Phone numbers, addresses, credentials, and raw AWBs (`awb_hash` in Rust, scrubbed JSON logs in Python) never appear in logs, Prometheus metrics, or Gemini prompts.
+
+For detailed Rust contracts, migration phases, and decision records, see [docs/architecture/rust-hybrid-architecture.md](architecture/rust-hybrid-architecture.md), [rust-gateway-api-contracts.md](architecture/rust-gateway-api-contracts.md), [rust-migration-plan.md](architecture/rust-migration-plan.md), and [rust-architecture-decisions.md](architecture/rust-architecture-decisions.md).

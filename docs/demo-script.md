@@ -3,16 +3,22 @@
 **Target Audience:** Ritu Malhotra (Head of Last-Mile Ops), Fatima (NDR Desk Lead), Karan (TMS Engineering)  
 **Pre-flight Setup:**
 ```powershell
-# Terminal 1: Start Backend (with .env containing a fresh TMS_API_KEY from scripts/create_sandbox_tenant.py)
-cd backend
+# Terminal 1 (Optional — Hybrid Rust TMS Gateway mode):
+cd tms-gateway
+$env:GATEWAY_SHARED_SECRET="demo-gateway-shared-secret-1234"
+$env:TMS_BASE_URL="https://d2fx6o52qv8n2b.cloudfront.net"
+.\target\release\tms-gateway.exe
+
+# Terminal 2: Start Backend (with .env containing a fresh TMS_API_KEY; set TMS_GATEWAY_MODE=rust for hybrid routing)
+cd ..\backend
 .\.venv\Scripts\alembic.exe upgrade head
 .\.venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
 
-# Terminal 2: Start Frontend
-cd frontend
+# Terminal 3: Start Frontend
+cd ..\frontend
 npm run start
 ```
-Verify readiness: `curl http://localhost:8000/readyz` -> `{"status":"ready","database":"ok","tms":"ok",...}`.
+Verify readiness: `curl http://localhost:8000/readyz` -> `{"status":"ready","database":"ok","tms_gateway_mode":"..."}`.
 
 ---
 

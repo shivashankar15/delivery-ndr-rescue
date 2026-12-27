@@ -1,215 +1,184 @@
 # Dellivery NDR Rescue Agent
 
-Production-minded AI-powered Non-Delivery Report (NDR) Rescue Agent and Operations Command Center built for Dellivery's last-mile D2C logistics operations.
+Production-minded hybrid Python + Rust AI-powered Non-Delivery Report (NDR) Rescue Agent and Operations Command Center built for Dellivery's last-mile D2C logistics operations.
+
+> **Verification Transparency Note:** This repository is a verified engineering prototype. Core Rust (`15/15`), Python (`40/41`, `1` live sandbox test skipped offline), cross-process Python-to-Rust TCP integration, Next.js production build, and `300/300` fallback-NLU simulated-TMS evaluation passed locally. Live Docker daemon container startup, live cloud Gemini benchmarking, and a live 4-week merchant pilot were **not** run in this environment (see Section 15).
+
+### Documentation Index
+- [Architecture Overview](docs/architecture.md) · [Hybrid Rust Gateway Architecture](docs/architecture/rust-hybrid-architecture.md)
+- [Rust Gateway Internal Contracts](docs/architecture/rust-gateway-api-contracts.md) · [Migration Plan](docs/architecture/rust-migration-plan.md) · [ADRs](docs/architecture/rust-architecture-decisions.md)
+- [Discovery Report](docs/discovery.md) · [API Contracts](docs/api-contracts.md) · [Operations Console Guide](docs/ops-console.md)
+- [Final Audit Report](docs/final-audit-report.md) · [300-Case Evaluation Report](docs/evaluation-report.md) · [5-Minute Demo Script](docs/demo-script.md) · [FDE Technical Walkthrough](docs/fde-walkthrough.md)
 
 ---
 
 ## 1. Project Overview
-Dellivery NDR Rescue automates multilingual customer outreach on chat within minutes of a failed Cash-on-Delivery (COD) attempt, resolves fixable delivery failures through deterministic policy validation and idempotent Transport Management System (TMS) write-backs, and gives the Gurugram operations desk a unified command center with real-time human takeover.
+Dellivery NDR Rescue automates multilingual customer outreach on chat after a failed Cash-on-Delivery (COD) attempt, validates delivery fixes against strict deterministic policies, executes idempotent TMS write-backs through an isolated Rust outbound gateway (`tms-gateway`), and equips operations staff with a unified Next.js command center and real-time human takeover.
 
-> **Status Note:** This is a completed engineering challenge prototype verified against the Dellivery TMS sandbox and local evaluation harness. It has **not** been deployed to production or run in a live 4-week merchant pilot.
+## 2. Problem Statement
+- **~18%** of COD shipments fail on the first delivery attempt, creating an NDR event.
+- Dellivery's 40-person NDR desk manually calls from spreadsheets, reaching only **~35%** of customers before Return-to-Origin (RTO) triggers.
+- Baseline pilot RTO stands at **31%**, costing brands **INR 150–200** in two-way freight per RTO.
+- **Pilot Targets (Design Goals, Not Measured Live Pilot Results):** Cut RTO from **31% to < 24%**, achieve **> 70%** re-attempt success, reach customers within **30 minutes**, keep median resolution **< 2 hours**, and keep AI + messaging cost **< INR 10 per rescued shipment**.
 
-### Documentation Index
-- [Discovery Report](docs/discovery.md) · [Implementation Plan](docs/implementation-plan.md) · [Architecture](docs/architecture.md)
-- [API Contracts](docs/api-contracts.md) · [Operations Console Guide](docs/ops-console.md)
-- [Final Audit Report](docs/final-audit-report.md) · [300-Case Evaluation Report](docs/evaluation-report.md) · [Requirement Traceability](docs/requirement-traceability.md)
-- [5-Minute Demo Script](docs/demo-script.md) · [FDE Technical Walkthrough](docs/fde-walkthrough.md)
-
-## 2. Business Problem
-- **~18%** of COD shipments fail on the first delivery attempt, generating an NDR event.
-- Dellivery's 40-person NDR desk manually calls from spreadsheets, reaching only **~35%** of customers—often after couriers already trigger Return-to-Origin (RTO).
-- Baseline pilot RTO stands at **31%**, costing brands **INR 150–200** in two-way freight per RTO and driving brand churn.
-- **4-Week Pilot Targets:** Cut RTO from **31% to < 24%**, achieve **> 70%** re-attempt success, reach customers within **30 minutes**, keep median resolution **< 2 hours**, and keep AI + messaging cost **< INR 10 per rescued shipment**.
-
-## 3. Proposed Solution
-An autonomous, policy-guarded conversational rescue engine coupled with a live Operations Command Center:
-- Continuously ingests open NDRs via rate-limited paginated polling (with webhook support extensible).
-- Engages customers across **English, Hindi, Hinglish, and Tamil** (including Roman Tamil and code-switching).
-- Enforces strict IST delivery calendar rules, pincode validation, explicit customer confirmation, and idempotent TMS write-backs.
-- Protects customer privacy (PII scrubbing + masked UI identifiers) and enforces immediate `STOP` suppression and non-argumentative abuse/discount handling.
-
-## 4. System Architecture
+## 3. System Architecture
 
 ```mermaid
 flowchart LR
-    TMS["Dellivery TMS API<br/>(30 req/min, 5xx/429, Idempotency-Key)"]
-    Poller["NdrPoller & Ingestion<br/>(25 rpm Token Bucket, LOW priority)"]
-    Reminder["One-Time Reminder Worker<br/>(1 reminder -> HUMAN_HANDOFF)"]
-    Orchestrator["Conversation Orchestrator<br/>(12-State Machine + Policy Engine)"]
-    Outbox["Idempotent Write Outbox<br/>(Per-AWB Lock + GET Reconciliation)"]
-    NLU["AI Provider Abstraction<br/>(Gemini Structured JSON / Deterministic Fallback)"]
-    DB[("PostgreSQL / SQLite<br/>8 Core Tables")]
-    OpsAPI["FastAPI REST APIs<br/>(/api/ops/*, /api/eval/*, /healthz, /readyz)"]
-    UI["Next.js Operations Console<br/>(Dashboard, Queue, Timeline, Takeover, Web Chat)"]
+    UI["Next.js 15 Ops Console & Web Chat<br/>(Port 3000)"]
+    PyAPI["Python FastAPI Backend (Port 8000)<br/>- /api/ops/*, /api/eval/*, /healthz, /readyz<br/>- ConversationOrchestrator (12 states) & Policy<br/>- Gemini / Deterministic Fallback NLU<br/>- OutboxService, NdrPoller, ReminderWorker"]
+    DB[("PostgreSQL 16 / SQLite<br/>(Owned Exclusively by Python)<br/>8 Core Tables + Outbox")]
+    RustGW["Rust TMS Gateway (Axum, Internal Port 8080)<br/>- Dual-Secret Auth & Bounded Deadlines<br/>- Per-Tenant Rate Limiter (25 rpm) + Startup Quarantine<br/>- Zero 5xx Write Retries; Pre-Send vs Ambiguous Errors<br/>- Hashed-AWB Tracing & Prometheus /metrics"]
+    TMS["Dellivery TMS API<br/>(30 req/min/key, 429, random 5xx)"]
 
-    TMS <-->|"Paginated GET /v1/ndr"| Poller
-    Poller --> DB
-    Reminder <--> DB
-    UI <--> OpsAPI
-    OpsAPI <--> Orchestrator
-    Orchestrator <-->|"PII-scrubbed context"| NLU
-    Orchestrator <--> Outbox
-    Outbox <-->|"Idempotent POST + GET Reconcile"| TMS
-    Orchestrator <--> DB
+    UI <-->|"HTTP / JSON"| PyAPI
+    PyAPI <-->|"SQLAlchemy 2.x"| DB
+    PyAPI <-->|"TMS_GATEWAY_MODE=rust<br/>Internal HTTP + X-Gateway-Token<br/>+ X-TMS-API-Key + Idempotency-Key"| RustGW
+    PyAPI -.->|"TMS_GATEWAY_MODE=python<br/>(Fallback Direct HTTPX)"| TMS
+    RustGW <-->|"HTTPS Bearer + Idempotency-Key"| TMS
 ```
 
-### Conversation State Machine
-```mermaid
-stateDiagram-v2
-    [*] --> INITIATED
-    INITIATED --> AWAITING_CUSTOMER: Initial outreach sent
-    AWAITING_CUSTOMER --> COLLECTING_SLOT: Reattempt intent (partial date/slot or rejected Sunday)
-    AWAITING_CUSTOMER --> COLLECTING_ADDRESS: Address intent (missing line1 or bad pincode)
-    COLLECTING_ADDRESS --> COLLECTING_LANDMARK: Valid line1 & pincode, missing landmark
-    COLLECTING_LANDMARK --> AWAITING_FINAL_CONFIRMATION: Landmark provided
-    AWAITING_CUSTOMER --> COLLECTING_PAYMENT_CONFIRMATION: Prepaid intent
-    COLLECTING_SLOT --> AWAITING_FINAL_CONFIRMATION: Valid IST date & slot collected
-    COLLECTING_PAYMENT_CONFIRMATION --> ACTION_PENDING: Customer confirms
-    AWAITING_FINAL_CONFIRMATION --> ACTION_PENDING: Customer confirms
-    ACTION_PENDING --> RESOLVED: Outbox TMS write SUCCEEDED
-    ACTION_PENDING --> HUMAN_HANDOFF: Ambiguous TMS failure / review needed
-    AWAITING_CUSTOMER --> HUMAN_HANDOFF: Unanswered after 1 reminder / repeated unclear
-    AWAITING_CUSTOMER --> CLOSED: Abusive customer (polite closure, 0 TMS writes)
-    AWAITING_CUSTOMER --> OPTED_OUT: STOP detected (TMS opt-out synced)
-```
+## 4. Python vs. Rust Responsibilities
+
+| Component | Owned Responsibilities |
+|---|---|
+| **Python FastAPI (`backend/`)** | Primary application backend; 12-state `ConversationOrchestrator`, Gemini structured JSON + deterministic fallback NLU, IST calendar & address/pincode policy checks, SQLAlchemy/Alembic schema (8 tables), `tms_write_outbox` + UUIDv5 `Idempotency-Key` generation, per-AWB locking, ambiguous write `GET` reconciliation (`OutboxService`), one-time reminder worker, human takeover/release, `/api/ops/*`, and `/api/eval/*`. Switches outbound transport via `TMS_GATEWAY_MODE=python\|rust`. |
+| **Rust TMS Gateway (`tms-gateway/`)** | Dedicated outbound TMS HTTP gateway (`Axum`/`Tokio`/`Reqwest`); constant-time dual-secret internal auth (`X-Gateway-Token`), per-tenant priority rate limiting (`25 rpm`, `HIGH`/`LOW`), `60s` startup quarantine / snapshot persistence, unshortened `429 Retry-After` cooldowns, bounded request deadlines, drain-safe `SIGTERM` shutdown (`12s`), zero blind `5xx` write retries, `UPSTREAM_AUTH` (`401`/`403`) separation, salted AWB-hashed JSON tracing, and low-cardinality Prometheus `/metrics`. |
+| **Next.js (`frontend/`)** | Operations Command Center UI (`/`, `/shipments`, `/shipments/[awb]`, `/conversations`, `/conversations/[id]`, `/brands`) and mobile-friendly customer web chat (`/chat`). |
 
 ## 5. Technology Stack
 - **Backend:** Python 3.11, FastAPI, SQLAlchemy 2.x (async), Alembic, HTTPX, Pydantic v2, Uvicorn.
-- **Database:** PostgreSQL 16 (production / Docker Compose) with `asyncpg` & `psycopg`, plus `aiosqlite` for fast local unit testing.
-- **AI / NLU:** `google-genai` (Gemini structured JSON output) behind `BaseNluProvider` with deterministic safety/policy pre-checks and `DeterministicNluProvider` fallback.
-- **Frontend:** Next.js 15 (App Router), TypeScript, Tailwind CSS, TanStack React Query, Lucide icons.
-- **Infrastructure:** Docker, Docker Compose, environment-based configuration (`pydantic-settings`).
+- **TMS Gateway:** Rust (`rust-version = "1.88"`), Axum 0.7, Tokio, Reqwest (`rustls-tls`), Serde, DashMap, Subtle, Secrecy, Tracing, Wiremock.
+- **Database:** PostgreSQL 16 (production / Docker Compose) and `aiosqlite` (local tests).
+- **AI / NLU:** `google-genai` (Gemini structured JSON) behind `BaseNluProvider` + deterministic safety/policy engine and `DeterministicNluProvider` fallback.
+- **Frontend:** Next.js 15, React 19, TypeScript, Tailwind CSS, TanStack React Query.
+- **Infrastructure:** Docker Compose (internal bridge network, persistent volumes, bounded grace shutdown).
 
-## 6. Main Capabilities
-- Rate-limited (25 req/min target with priority queueing) TMS ingestion and write-back.
-- All 5 NDR failure resolution workflows with explicit confirmation before mutation.
-- Dynamic multilingual detection & mirroring (`en`, `hi`, `hinglish`, `ta`).
-- Persistent one-time reminder & no-reply escalation worker surviving restarts.
-- Operations Command Center with live KPIs, 11-column filterable queue, chronological timeline, brand configuration, human takeover/release, and WhatsApp-style customer web chat.
+## 6. Main Features
+- **Five Multilingual NDR Flows:** `CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, and `COD_NOT_READY` across **English, Hindi, Hinglish, and Tamil** (including Roman Tamil).
+- **Safety & Compliance Guardrails:** Instant `STOP` opt-out suppression, non-argumentative abusive-customer closure (`0` TMS writes), strict no-discount/no-refund promises, PII/secret scrubbing in logs and Gemini prompts, and human takeover AI suppression.
+- **Resilient Write-Back & Recovery:** Pre-send failures (`ConnectError`, `GATEWAY_DRAINING`, `STARTUP_QUARANTINE`, `429 RATE_LIMITED`) reset outbox rows cleanly without false success; post-send failures (`5xx`, write timeout) trigger `AMBIGUOUS_WRITE` -> `GET /v1/shipments/{awb}` reconciliation.
+- **Operations Console & Metrics:** Real DB-backed KPIs (distinguishing measured metrics from `₹175` estimated RTO savings), 11-column filterable queue, chronological timelines, brand policies, human takeover/release, and `/chat`.
 
-## 7. Five NDR Resolution Flows
-1. **`CUSTOMER_NOT_REACHABLE`:** Explains missed attempt, collects valid IST date (`today..+3 days`, excluding Sunday) and slot (`morning`/`afternoon`/`evening`), obtains confirmation, books `POST /reattempt`.
-2. **`ADDRESS_ISSUE`:** Collects house/flat number (`line1`), `landmark`, and 6-digit `pincode` locally; checks `GET /pincodes/{pin}` to reject invalid 5-digit and valid-but-unserviceable pincodes; obtains confirmation, writes `POST /address`.
-3. **`FUTURE_DELIVERY_REQUESTED`:** Validates preferred IST date/slot (rejecting Sundays and >3-day dates), confirms, books `POST /reattempt`.
-4. **`CUSTOMER_REFUSED`:** Handles *"never ordered"* and explicit refusal non-argumentatively; confirms cancellation before calling `POST /rto`.
-5. **`COD_NOT_READY`:** Offers re-attempt or online prepaid switch (`POST /payment-mode`), clarifies payment must be completed at the returned TMS `payment_link`, confirms, and returns the link.
+## 7. Setup Instructions (Local)
 
-## 8. Multilingual Support
-- Supports **English (`en`)**, **Hindi Devanagari (`hi`)**, **Hinglish (`hinglish`)**, and **Tamil (`ta`, including Roman Tamil)** with dynamic per-turn detection (`agents/language.py`).
-- Preserves customer language across turns even when `customer.preferred_language` is `null` (30.7% of seeded NDR events).
-
-## 9. TMS Integration
-- Built in `backend/app/integrations/tms_client.py` against `https://d2fx6o52qv8n2b.cloudfront.net/`:
-  - Bearer authentication, paginated `GET /v1/ndr?status=open`, `GET /v1/shipments/{awb}`, `GET /v1/pincodes/{pincode}`, and all 5 write endpoints.
-  - Shared `PriorityRateLimiter` (25 req/min, reserving slots for live actions over background polling).
-  - Global `429 Retry-After` cooldown propagation and jittered exponential backoff for `5xx` reads.
-
-## 10. Idempotency and Failure Recovery
-- `OutboxService` (`backend/app/services/outbox_service.py`) persists every intended write in `tms_write_outbox` before sending, using a deterministic `operation_identity` and UUIDv5 `Idempotency-Key`.
-- Enforces per-AWB locking (`asyncio.Lock` + PostgreSQL `SELECT ... FOR UPDATE`), database uniqueness constraints, and pre-write `GET /v1/shipments/{awb}` checks to prevent duplicate re-attempts.
-- On write timeout or ambiguous `5xx`, reconciles via `GET /v1/shipments/{awb}`: marks `SUCCEEDED` if landed, retries at most once with the **exact same `Idempotency-Key`** if untouched (`NDR`), or flags `HUMAN_HANDOFF` (`NEEDS_HUMAN_REVIEW`). Startup recovery (`reconcile_pending_outbox()`) heals `PENDING`/`IN_FLIGHT` rows after restarts.
-
-## 11. Database Schema Overview
-8 tables managed via Alembic migrations `0001`–`0003`:
-- `shipments` (AWB PK, masked phone + SHA-256 phone hash, address, payment/attempt projection, `opted_out`)
-- `ndr_events` (`ndr_id` PK, `awb` FK, reason, attempt, `tms_ndr_status`)
-- `opt_outs` (`awb` unique, salted `phone_hash`, `tms_synced`)
-- `conversations` (UUID PK, 12-state `CheckConstraint`, `human_takeover`, `takeover_at`, `released_at`, `reminder_sent`, `draft_action_json`, token/INR cost fields)
-- `messages` (`conversation_id` FK, `sender` `CUSTOMER|AI|HUMAN|SYSTEM`, `turn_index`)
-- `tms_write_outbox` (unique `operation_identity` & `idempotency_key`, `status`, `attempts`, `response_json`)
-- `audit_logs` (PII-scrubbed chronological system/operator/TMS audit records)
-- `brand_configs` (per-brand tone, languages, allowed actions, reminder overrides)
-
-## 12. Evaluation Endpoints
-Conditionally enabled when `EVAL_ENDPOINTS_ENABLED=true` (disabled `404` in production):
-- `POST /api/eval/conversations` — `{"awb", "tms_api_key"}` -> `{"conversation_id", "messages": [{"text"}]}`
-- `POST /api/eval/conversations/{id}/messages` — `{"text"}` -> `{"messages": [{"text"}]}`
-
-## 13. Operations Dashboard
-- `GET /api/ops/metrics`, `/shipments`, `/shipments/{awb}`, `/shipments/{awb}/timeline`, `/conversations`, `/conversations/{id}`, `/brands`, `PUT /brands/{brand_name}`, and `/api/ops/chat/*`.
-- Next.js Console (`/`, `/shipments`, `/shipments/[awb]`, `/conversations`, `/conversations/[id]`, `/brands`, `/chat`) uses real backend APIs with masked PII (`******1521`) and explicitly distinguishes measured KPIs from estimated RTO savings.
-
-## 14. Human Takeover
-- `POST /api/ops/conversations/{id}/takeover` pauses AI auto-replies in `ConversationOrchestrator`, records `assigned_operator` + `takeover_at`, and appends a `SYSTEM` event.
-- Incoming customer messages remain stored while AI stays silent; operator messages (`POST .../messages`) appear in the same timeline; `POST .../release` records `released_at` and restores AI state.
-
-## 15. Security and Privacy
-- `PiiRedactingFormatter` scrubs 10-digit phones, addresses, `tms_api_key`, `gemini_api_key`, and `authorization` from all structured JSON logs.
-- External Gemini prompts scrub phone numbers and omit customer names/addresses.
-- `OPS_API_KEY` protects `/api/ops/*` when set; `Settings.validate_production_safety()` blocks unsafe production startups (`EVAL_ENDPOINTS_ENABLED=true`, empty `OPS_API_KEY`, default `PII_HASH_SALT`, or `*` CORS).
-
-## 16. Local Installation
 ```powershell
-# Backend
-cd backend
+# 1. Rust TMS Gateway (from repo root)
+cd tms-gateway
+cargo build --release
+
+# 2. Python Backend
+cd ..\backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\alembic.exe upgrade head
 
-# Frontend
+# 3. Frontend
 cd ..\frontend
 npm install
+npm run build
 ```
 
-## 17. Environment Configuration
+## 8. Environment Configuration
+
+Copy `.env.example` to `.env` before running:
 ```powershell
 Copy-Item .env.example .env
-python scripts/create_sandbox_tenant.py --name dellivery-pilot
-```
-Configure in `.env`: `DATABASE_URL`, `TMS_API_KEY`, `EVAL_ENDPOINTS_ENABLED`, `LLM_PROVIDER` (`gemini` or `fallback`), `GEMINI_API_KEY`, `OPS_API_KEY`, `PII_HASH_SALT`, `CORS_ORIGINS`.
-
-## 18. Database Migrations
-```powershell
-cd backend
-.\.venv\Scripts\alembic.exe upgrade head
 ```
 
-## 19. Running Backend
-```powershell
-cd backend
-.\.venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
-```
-Health & readiness: `GET /healthz`, `GET /readyz`.
+Key environment variables:
+- `APP_ENV` (`development` | `production`)
+- `DATABASE_URL` (PostgreSQL asyncpg URL, or SQLite async for local testing)
+- `TMS_BASE_URL` (`https://d2fx6o52qv8n2b.cloudfront.net`) & `TMS_API_KEY`
+- `TMS_GATEWAY_MODE` (`python` default | `rust` for hybrid gateway routing)
+- `TMS_GATEWAY_URL` (`http://localhost:8080` locally, `http://tms-gateway:8080` in Docker Compose)
+- `GATEWAY_SHARED_SECRET` (required in production when `TMS_GATEWAY_MODE=rust`; `GATEWAY_SHARED_SECRET_NEXT` optional for zero-downtime key rotation)
+- `STARTUP_QUARANTINE_SECONDS` (`60` default in Rust memory mode; `RATE_LIMIT_STATE_PATH` optional for snapshot persistence)
+- `WRITE_RETRY_ON_429` (`false` mandatory default)
+- `LLM_PROVIDER` (`gemini` | `fallback`), `GEMINI_API_KEY`, `OPS_API_KEY`, `PII_HASH_SALT`, `EVAL_ENDPOINTS_ENABLED`
 
-## 20. Running Frontend
+## 9. Docker Compose Instructions
+
+**Hybrid Mode (`db` + `tms-gateway` + `backend` + `frontend`):**
 ```powershell
-cd frontend
+# Set TMS_GATEWAY_MODE=rust and GATEWAY_SHARED_SECRET in .env
+docker compose up --build
+```
+- `tms-gateway` listens strictly on internal port `8080` (`expose: ["8080"]`, no public host port) on `dellivery_internal` network, persists snapshots to `tms_gateway_state`, and shuts down gracefully (`SHUTDOWN_GRACE_SECONDS=12`, `stop_grace_period=15s`).
+- **Python-Only Fallback Mode (without Rust):** With `TMS_GATEWAY_MODE=python`, `backend` requires only `db`:
+  ```powershell
+  docker compose up db backend frontend --build
+  ```
+
+## 10. API Endpoints
+
+- **Mandatory Evaluation Contracts (`EVAL_ENDPOINTS_ENABLED=true`, `404` in production):**
+  - `POST /api/eval/conversations` — `{"awb", "tms_api_key"}` -> `{"conversation_id", "messages": [{"text"}]}`
+  - `POST /api/eval/conversations/{id}/messages` — `{"text"}` -> `{"messages": [{"text"}]}`
+- **Python Health & Ops (`/api/ops/*` protected when `OPS_API_KEY` is set):**
+  - `GET /healthz`, `GET /readyz` (depends on DB + local gateway readiness, **never** fails `503` on temporary upstream TMS outages)
+  - `GET /api/ops/metrics`, `/shipments`, `/shipments/{awb}`, `/shipments/{awb}/timeline`, `/conversations`, `/conversations/{id}`, `POST .../takeover`, `POST .../release`, `POST .../messages`, `GET/PUT /brands`, `POST /chat/start`, `POST /chat/{id}/messages`
+- **Rust Gateway Internal API (`tms-gateway:8080`):**
+  - `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /internal/v1/upstream-status`
+  - `GET /internal/v1/ndr`, `GET /internal/v1/shipments/{awb}`, `GET /internal/v1/pincodes/{pincode}`
+  - `POST /internal/v1/shipments/{awb}/{reattempt,address,payment-mode,rto,opt-out}` (all require `X-Gateway-Token`, `X-TMS-API-Key`, and unmodified `Idempotency-Key`)
+
+## 11. Test & Build Commands
+
+```powershell
+# Rust TMS Gateway (fmt, clippy, unit+wiremock suite, release binary)
+cd tms-gateway
+cargo fmt --check
+cargo clippy --all-targets --offline -- -D warnings
+cargo test --offline
+cargo build --release --offline
+
+# Python Backend (all unit, Phase B, outbox, ops, eval & cross-process Rust tests)
+cd ..\backend
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Live TMS Sandbox Integration (requires network & sandbox reachability)
+$env:RUN_SANDBOX_TESTS="1"; .\.venv\Scripts\python.exe -m pytest -m integration -v
+
+# Frontend Production Build
+cd ..\frontend
 npm run build
-npm run start
-```
-Open `http://localhost:3000/` (Ops Console) and `http://localhost:3000/chat` (Customer Web Chat).
-
-## 21. Running Tests
-```powershell
-cd backend
-# Unit, contract, and failure-injection suite (32 tests, mocked TMS)
-.\.venv\Scripts\pytest.exe -m "not integration" -v
-
-# Live TMS sandbox integration test (1 test against live sandbox)
-$env:RUN_SANDBOX_TESTS="1"; .\.venv\Scripts\pytest.exe -m integration -v
 ```
 
-## 22. Running the 300-Case Evaluation
+## 12. 300-Case Evaluation Instructions
+
 ```powershell
 cd backend
 $env:LLM_PROVIDER="fallback"
 .\.venv\Scripts\python.exe -m app.evaluation.runner --dataset <path-to-sample_conversations.jsonl> --report eval_report.json
 ```
-Measured **300/300 (100.0%)** using `DeterministicNluProvider` (`LLM_PROVIDER=fallback`) against the local simulated TMS transport (`InMemorySandboxTmsTransport`). This measures deterministic policy, state machine, language routing, and write-back orchestration—it does **not** represent live Gemini LLM accuracy or latency.
 
-## 23. Docker Deployment
-```powershell
-docker compose up --build
-```
-Starts PostgreSQL 16 (`db`), FastAPI (`backend` running `alembic upgrade head` on startup), and Next.js (`frontend`).
+## 13. Complete End-to-End Demo Walkthrough
 
-## 24. Known Limitations & Test Scope
-- **Tested & Verified:**
-  - **32/32** backend unit, eval-contract, and failure-injection tests (`pytest -m "not integration"`, SQLite async + mocked TMS).
-  - **1/1** live Dellivery TMS sandbox integration test (`pytest -m integration`, 33 total automated tests).
-  - **300/300** gold conversation benchmark in **fallback NLU mode (`LLM_PROVIDER=fallback`) with local simulated TMS (`InMemorySandboxTmsTransport`)** — not live Gemini performance.
-  - Alembic migrations `0001`–`0003` on SQLite async, Next.js production build (`npm run build`), and live FastAPI + Next.js + TMS sandbox E2E UI capture.
-- **Not Yet Executed Live (Blocked by Host Environment):**
-  - **PostgreSQL / Docker Compose Live Execution:** Docker Desktop daemon was not running on the verification host, so live PostgreSQL migrations and `SELECT ... FOR UPDATE` row locking were not executed against a live Postgres server.
-  - **Live Gemini API Benchmark:** `GEMINI_API_KEY` was not configured; Gemini structured JSON parsing and PII scrubbing were verified with mocked provider responses, while live Gemini accuracy, latency, and token cost remain unmeasured.
-  - **Production Deployment & Pilot Metrics:** Not yet deployed to production; business pilot outcomes (`RTO < 24%`, `> 70%` reattempt success, `< INR 10/rescue`) are design targets, not measured live pilot results.
-  - **Horizontal Multi-Worker Locking:** `_CONV_LOCKS` and `eval_tms_keys` are in-process; multi-replica production deployments should run single-worker per shard or move eval-key/turn locks to Redis.
+See [docs/demo-script.md](docs/demo-script.md) for the timed 5-minute walkthrough covering:
+1. Incoming NDR event (`POST /v1/sandbox/ndr` or `NdrPoller` ingestion)
+2. Automated multilingual outreach (`/chat` or `POST /api/eval/conversations`)
+3. Customer response & policy validation (IST non-Sunday slot / pincode validation)
+4. Confirmation & idempotent TMS write-back through Rust Gateway (`outbox` `Idempotency-Key` -> `REATTEMPT_SCHEDULED`)
+5. Real-time Operations Dashboard KPI & Shipment Queue update
+6. Chronological Shipment Timeline & Outbox inspection
+7. Operator Human Takeover (`POST /api/ops/conversations/{id}/takeover` -> AI silence -> manual reply -> `release`)
+
+## 14. Performance & Reliability Benchmark (Local Loopback Mock TMS)
+
+Measured on equivalent `20 GET /shipments + 5 POST /reattempt` local loopback workloads (`STARTUP_QUARANTINE_SECONDS=0`, `30 rpm` bucket):
+- **Python mode (`TmsClient`):** `total = 157.54 ms`, `mean = 6.30 ms`, `p50 = 6.16 ms`, `p95 = 7.10 ms`; sent **`5` HTTP attempts** on an injected `500` write (legacy blind retry loop).
+- **Rust mode (`RustGatewayTmsClient` -> `tms-gateway.exe`):** `total = 407.93 ms`, `mean = 16.32 ms`, `p50 = 15.69 ms`, `p95 = 31.39 ms` (`+10.02 ms` mean loopback proxy hop overhead), **`8.21 MB`** Rust working-set RSS, and sent **`1` HTTP attempt** (`0` blind retries) on an injected `500` write before delegating to Python `OutboxService` `GET` reconciliation.
+
+## 15. Known Limitations & Live vs. Simulated Verification Status
+
+- **Verified & Passed Locally:**
+  - **15/15** Rust `tms-gateway` tests (`wiremock` upstream mocks), `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release --offline`.
+  - **40/41** Python backend tests (`1` live sandbox test skipped offline), including **8** Phase B & cross-process Python -> live `tms-gateway.exe` -> local HTTP mock TMS tests.
+  - **8/8** Next.js routes compiled cleanly (`npm run build`).
+  - **300/300** gold conversation evaluation previously verified in `LLM_PROVIDER=fallback` mode with `InMemorySandboxTmsTransport` (`1/1` live TMS sandbox test verified in earlier Phase 4 run).
+- **Not Executed / Blocked by Host Environment:**
+  - **Docker Engine / PostgreSQL Containers:** Docker Engine daemon is not running on this host (`//./pipe/docker_engine` unavailable), so `docker build`, `docker compose up`, and live PostgreSQL container tests (`SELECT ... FOR UPDATE`) were not executed here.
+  - **Live Gemini API Benchmark:** `GEMINI_API_KEY` is not present locally; Gemini JSON parsing/PII scrubbing ran mocked, not live.
+  - **Live Sandbox Through Rust:** `RUN_SANDBOX_TESTS=1` was skipped offline; Python -> Rust -> live `d2fx6o52qv8n2b.cloudfront.net` traffic awaits live deployment with valid `.env` credentials.
+  - **Horizontal Rate-Limit Scaling:** Single-replica `tms-gateway` uses in-memory `DashMap` + optional file snapshot persistence; multi-replica Redis coordination (`Phase E`) is designed in ADRs but not yet implemented.
