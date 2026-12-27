@@ -9,7 +9,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dellivery}
       POSTGRES_DB: ${POSTGRES_DB:-dellivery_ndr}
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -61,12 +61,14 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      tms-gateway:
+        condition: service_healthy
     env_file:
       - path: .env
         required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-dellivery}:${POSTGRES_PASSWORD:-dellivery}@db:5432/${POSTGRES_DB:-dellivery_ndr}
-      TMS_GATEWAY_MODE: ${TMS_GATEWAY_MODE:-python}
+      TMS_GATEWAY_MODE: ${TMS_GATEWAY_MODE:-rust}
       TMS_GATEWAY_URL: ${TMS_GATEWAY_URL:-http://tms-gateway:8080}
       GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET:-dev-only-gateway-secret-change-me}
     ports:
@@ -86,7 +88,7 @@ services:
       - dellivery_internal
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
     environment:
       NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
     ports:

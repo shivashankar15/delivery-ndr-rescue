@@ -23,8 +23,17 @@ _SENSITIVE_KEYS = frozenset(
         "x-gateway-token",
         "x-tms-api-key",
         "ops_api_key",
+        "tms_webhook_secret",
+        "x-webhook-secret",
+        "token",
+        "secret",
     }
 )
+
+
+def hash_awb(awb: str, salt: str = "") -> str:
+    """Compute a short non-reversible SHA-256 digest for AWB correlation in logs."""
+    return hashlib.sha256(f"{salt}:{awb}".encode("utf-8")).hexdigest()[:12]
 
 
 def scrub_pii_text(text: str) -> str:
@@ -33,9 +42,11 @@ def scrub_pii_text(text: str) -> str:
 
 
 def scrub_pii_value(value: Any, key: str | None = None) -> Any:
-    """Recursively redact sensitive keys and phone numbers from structured log payloads."""
+    """Recursively redact sensitive keys, raw AWBs, and phone numbers from structured log payloads."""
     if key and key.lower() in _SENSITIVE_KEYS:
         return "[REDACTED]"
+    if key and key.lower() == "awb" and isinstance(value, str):
+        return hash_awb(value)
     if isinstance(value, dict):
         return {str(k): scrub_pii_value(v, str(k)) for k, v in value.items()}
     if isinstance(value, list):

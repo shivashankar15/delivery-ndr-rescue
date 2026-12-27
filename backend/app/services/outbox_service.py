@@ -3,10 +3,10 @@ import hashlib
 import json
 import uuid
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -739,26 +739,75 @@ class OutboxService:
         else:
             row.tms_synced = row.tms_synced or tms_synced
 
-    async def reconcile_pending_outbox(self) -> int:
+    async def reconcile_pending_outbox(
+        self,
+        *,
+        respect_backoff: bool = False,
+        min_inflight_age_seconds: int = 0,
+    ) -> int:
         """
-        Startup/recovery sweep for outbox rows left PENDING or IN_FLIGHT across crashes/restarts,
-        and for ACTION_PENDING conversations whose outbox write already completed.
+        Startup/periodic recovery sweep for outbox rows left PENDING or IN_FLIGHT across
+        crashes, restarts, or deferred pre-send failures, plus ACTION_PENDING conversations
+        whose outbox write already completed.
+
+        Args:
+            respect_backoff: When True (periodic worker mode), skip PENDING rows whose
+                ``next_retry_at`` is still in the future, and skip IN_FLIGHT rows newer
+                than ``min_inflight_age_seconds``.
+            min_inflight_age_seconds: Minimum age before recovering an IN_FLIGHT row when
+                ``respect_backoff`` is enabled, preventing races with active mutations.
         """
         from app.models.conversation import Conversation, ConversationState
         from app.models.ndr_event import NdrEvent
 
-        pending_rows = (
+        now = utc_now()
+        if respect_backoff:
+            stale_cutoff = now - timedelta(seconds=min_inflight_age_seconds)
+            status_filter = or_(
+                and_(
+                    TmsWriteOutbox.status == OutboxStatus.PENDING.value,
+                    or_(
+                        TmsWriteOutbox.next_retry_at.is_(None),
+                        TmsWriteOutbox.next_retry_at <= now,
+                    ),
+                ),
+                and_(
+                    TmsWriteOutbox.status == OutboxStatus.IN_FLIGHT.value,
+                    TmsWriteOutbox.updated_at <= stale_cutoff,
+                ),
+            )
+        else:
+            status_filter = TmsWriteOutbox.status.in_(
+                [OutboxStatus.PENDING.value, OutboxStatus.IN_FLIGHT.value]
+            )
+
+        candidate_ids = (
             await self.session.execute(
-                select(TmsWriteOutbox).where(
-                    TmsWriteOutbox.status.in_(
-                        [OutboxStatus.PENDING.value, OutboxStatus.IN_FLIGHT.value]
-                    )
-                )
+                select(TmsWriteOutbox.id)
+                .where(status_filter)
+                .order_by(TmsWriteOutbox.created_at.asc())
             )
         ).scalars().all()
 
+        bind = self.session.get_bind()
+        is_postgres = bind is not None and bind.dialect.name != "sqlite"
+
         reconciled_count = 0
-        for ob in pending_rows:
+        for row_id in candidate_ids:
+            row_stmt = select(TmsWriteOutbox).where(TmsWriteOutbox.id == row_id)
+            if is_postgres:
+                row_stmt = row_stmt.with_for_update(skip_locked=True)
+            ob = (await self.session.execute(row_stmt)).scalar_one_or_none()
+            if ob is None:
+                continue
+            if ob.status not in {OutboxStatus.PENDING.value, OutboxStatus.IN_FLIGHT.value}:
+                continue
+            if respect_backoff and ob.status == OutboxStatus.PENDING.value and ob.next_retry_at is not None:
+                retry_at = ob.next_retry_at
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                if retry_at > utc_now():
+                    continue
             async with _AWB_LOCKS[ob.awb]:
                 shipment = await self._lock_shipment(ob.awb)
                 await self._reconcile_ambiguous_write(
@@ -769,7 +818,11 @@ class OutboxService:
                     action_type=ob.action_type,
                     payload=dict(ob.payload_json or {}),
                     actor="RECOVERY_WORKER",
-                    original_error="Recovered pending/in-flight outbox entry after restart",
+                    original_error=(
+                        "Periodic retry/reconciliation sweep for deferred/pending outbox entry"
+                        if respect_backoff
+                        else "Recovered pending/in-flight outbox entry after restart"
+                    ),
                 )
                 reconciled_count += 1
 

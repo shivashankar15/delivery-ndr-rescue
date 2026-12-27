@@ -395,7 +395,7 @@ class RustGatewayTmsClient:
             )
             return TmsPincodeResult.model_validate(data)
         except TmsValidationError as exc:
-            if exc.status_code == 404:
+            if exc.status_code in {400, 404}:
                 return TmsPincodeResult(pincode=pincode, valid=False, serviceable=False)
             raise
 
@@ -541,4 +541,10 @@ def build_tms_client(
     cfg = settings or get_settings()
     if cfg.tms_gateway_mode == "rust":
         return RustGatewayTmsClient(api_key, settings=cfg)
-    return TmsClient(api_key, rate_limiter=rate_limiter)
+    return TmsClient(
+        api_key,
+        base_url=cfg.tms_base_url,
+        rate_limiter=rate_limiter,
+        timeout_seconds=cfg.tms_request_timeout_seconds,
+        max_retries=cfg.tms_max_retries,
+    )

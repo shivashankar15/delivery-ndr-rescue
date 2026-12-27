@@ -371,5 +371,17 @@ def localized_text(key: str, language: LanguageCode, **kwargs: str) -> str:
             "hinglish": "Please batayein kya aapko re-attempt, address update, online payment ya cancel chahiye?",
             "ta": "மறுமுயற்சி, முகவரி மாற்றம், ஆன்லைன் கட்டணம் அல்லது ரத்து எது வேண்டும் எனத் தெரிவிக்கவும்?",
         },
+        "action_pending_retry": {
+            "en": "Thank you for confirming. Your request is queued and will be updated with our delivery partner shortly.",
+            "hi": "पुष्टि के लिए धन्यवाद। आपका अनुरोध कतार में है और जल्द ही हमारे डिलीवरी पार्टनर के सिस्टम में अपडेट हो जाएगा।",
+            "hinglish": "Confirm karne ke liye shukriya. Aapki request queue kar di gayi hai aur jaldi delivery system mein update ho jayegi.",
+            "ta": "உறுதிப்படுத்தியதற்கு நன்றி. உங்கள் கோரிக்கை வரிசையில் உள்ளது; விரைவில் டெலிவரி அமைப்பில் புதுப்பிக்கப்படும்.",
+        },
+        "action_not_available": {
+            "en": "That option is currently unavailable for {brand}. Would you like one of these instead: {options}?",
+            "hi": "{brand} के लिए यह विकल्प अभी उपलब्ध नहीं है। क्या आप इनमें से कोई चुनना चाहेंगे: {options}?",
+            "hinglish": "{brand} ke liye yeh option abhi available nahi hai. Kya aap inmein se kuch choose karna chahenge: {options}?",
+            "ta": "{brand} ஆர்டருக்கு இந்த விருப்பம் தற்போது இல்லை. இதற்குப் பதிலாக {options} தேர்வு செய்யலாமா?",
+        },
     }
     return table[key][language].format(**kwargs)

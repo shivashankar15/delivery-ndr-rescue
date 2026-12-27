@@ -302,16 +302,34 @@ async def test_security_ops_auth_readyz_and_production_guardrails(tmp_path) -> N
     await engine.dispose()
 
     prod_like = Settings(
+        _env_file=None,
         app_env="production",
         eval_endpoints_enabled=False,
         ndr_poller_enabled=False,
         reminder_worker_enabled=False,
+        outbox_worker_enabled=False,
+        tms_gateway_mode="python",
         database_url=db_url,
         ops_api_key="super-secret-ops-key",
         pii_hash_salt="prod-salt-999",
         cors_origins="https://ops.dellivery.example",
     )
     app = create_app(custom_settings=prod_like)
+
+    # Also verify Rust gateway mode in production enforces GATEWAY_SHARED_SECRET
+    with pytest.raises(RuntimeError):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            eval_endpoints_enabled=False,
+            tms_gateway_mode="rust",
+            tms_gateway_url="http://tms-gateway:8080",
+            gateway_shared_secret="",
+            database_url=db_url,
+            ops_api_key="super-secret-ops-key",
+            pii_hash_salt="prod-salt-999",
+            cors_origins="https://ops.dellivery.example",
+        ).validate_production_safety()
     with TestClient(app) as client:
         assert client.get("/api/ops/metrics").status_code == 401
         assert client.get("/api/ops/metrics", headers={"X-Ops-Key": "wrong"}).status_code == 401

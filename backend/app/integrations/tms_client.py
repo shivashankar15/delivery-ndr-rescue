@@ -420,6 +420,15 @@ class TmsClient:
                     retryable=True,
                 )
 
+            if response.status_code in {401, 403}:
+                code, msg = self._parse_error_payload(response)
+                raise TmsAuthError(
+                    f"TMS authentication error ({response.status_code} {code}): {msg}",
+                    status_code=response.status_code,
+                    error_code=code or "UPSTREAM_AUTH_ERROR",
+                    retryable=False,
+                )
+
             if response.status_code >= 400:
                 code, msg = self._parse_error_payload(response)
                 raise TmsValidationError(
@@ -490,7 +499,7 @@ class TmsClient:
             )
             return TmsPincodeResult.model_validate(data)
         except TmsValidationError as exc:
-            if exc.status_code == 404:
+            if exc.status_code in {400, 404}:
                 return TmsPincodeResult(pincode=pincode, valid=False, serviceable=False)
             raise
 

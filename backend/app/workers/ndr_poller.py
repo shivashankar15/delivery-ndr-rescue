@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agents.orchestrator import ConversationOrchestrator
 from app.core.logging import get_logger
 from app.integrations.tms_client import RequestPriority, TmsError, TmsGatewayPort
 from app.services.ndr_ingestion import NdrIngestionService
@@ -36,6 +37,7 @@ class NdrPoller:
         poll_interval_seconds: int = 20,
         readiness_check: Callable[[], Awaitable[bool]] | None = None,
         on_gateway_ready: Callable[[], Awaitable[None]] | None = None,
+        auto_outreach_enabled: bool = False,
     ) -> None:
         self.session_factory = session_factory
         self.tms_client = tms_client
@@ -43,6 +45,7 @@ class NdrPoller:
         self.poll_interval_seconds = poll_interval_seconds
         self._readiness_check = readiness_check
         self._on_gateway_ready = on_gateway_ready
+        self.auto_outreach_enabled = auto_outreach_enabled
         self._next_page: int = 1
         self._stop_event = asyncio.Event()
         self._high_priority_inflight = 0
@@ -99,6 +102,7 @@ class NdrPoller:
 
             async with self.session_factory() as session:
                 svc = NdrIngestionService(session)
+                events_for_outreach = []
                 for ev in ndr_page.data:
                     stats.events_seen += 1
                     res = await svc.ingest_event(ev)
@@ -106,7 +110,13 @@ class NdrPoller:
                         stats.new_events += 1
                     if not res.should_contact:
                         stats.skipped_existing_or_opted_out += 1
+                    elif self.auto_outreach_enabled and res.is_new_ndr:
+                        events_for_outreach.append(ev)
                 await session.commit()
+                if events_for_outreach:
+                    orch = ConversationOrchestrator(session, self.tms_client)
+                    for ev in events_for_outreach:
+                        await orch.initiate_outreach_for_ndr(ev)
 
             if ndr_page.next_page is None:
                 self._next_page = 1

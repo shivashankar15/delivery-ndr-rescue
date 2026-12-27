@@ -48,6 +48,14 @@ class Settings(BaseSettings):
     cors_origins: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
     ops_api_key: str = Field(default="")
 
+    outbox_worker_enabled: bool = Field(default=True)
+    outbox_poll_interval_seconds: int = Field(default=10, ge=1)
+    outbox_inflight_stale_seconds: int = Field(default=60, ge=5)
+    tms_webhook_enabled: bool = Field(default=True)
+    tms_webhook_secret: str = Field(default="")
+    ndr_auto_outreach_enabled: bool = Field(default=False)
+    public_rate_limit_per_minute: int = Field(default=60, ge=1)
+
     def validate_production_safety(self) -> None:
         if self.tms_gateway_mode == "rust" and not self.tms_gateway_url.strip():
             raise RuntimeError("TMS_GATEWAY_URL must be set when TMS_GATEWAY_MODE=rust")

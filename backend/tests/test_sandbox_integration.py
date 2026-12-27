@@ -72,10 +72,13 @@ async def test_live_tms_sandbox_client_and_eval_endpoints(tmp_path) -> None:
     await engine.dispose()
 
     settings = Settings(
+        _env_file=None,
         app_env="test",
         eval_endpoints_enabled=True,
         ndr_poller_enabled=False,
         reminder_worker_enabled=False,
+        outbox_worker_enabled=False,
+        tms_gateway_mode="python",
         database_url=db_url,
         llm_provider="fallback",
     )

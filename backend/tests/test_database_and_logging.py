@@ -7,7 +7,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.logging import PiiRedactingFormatter, hash_phone
+from app.core.logging import PiiRedactingFormatter, hash_awb, hash_phone
 from app.models import Conversation, ConversationState, NdrEvent, Shipment
 
 
@@ -117,9 +117,10 @@ def test_pii_redacting_log_formatter() -> None:
     parsed = json.loads(output)
     assert "9876543210" not in output
     assert "Shanti Apartments" not in output
+    assert "DLV123" not in output
     assert parsed["context"]["phone"] == "[REDACTED]"
     assert parsed["context"]["address"] == "[REDACTED]"
-    assert parsed["context"]["awb"] == "DLV123"
+    assert parsed["context"]["awb"] == hash_awb("DLV123")
 
 
 def test_hash_phone_deterministic() -> None:

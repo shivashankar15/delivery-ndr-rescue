@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Send, Loader2, ShieldAlert, Package } from "lucide-react";
 import {
-  fetchConversationDetail,
+  fetchCustomerChatSession,
   fetchShipments,
   sendCustomerChatMessage,
   startCustomerChat,
@@ -32,12 +32,13 @@ export default function CustomerWebChatPage() {
   const sampleShipmentsQuery = useQuery({
     queryKey: ["chat-sample-shipments"],
     queryFn: () => fetchShipments({ page: 1, per_page: 10 }),
+    retry: false,
   });
 
   // Poll live conversation state/messages so operator replies during Human Takeover appear automatically
   const liveConvQuery = useQuery({
     queryKey: ["chat-live-conv", conversationId],
-    queryFn: () => fetchConversationDetail(conversationId!),
+    queryFn: () => fetchCustomerChatSession(conversationId!),
     enabled: Boolean(conversationId),
     refetchInterval: 3000,
   });

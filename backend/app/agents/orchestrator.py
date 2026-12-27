@@ -20,12 +20,14 @@ from app.core.logging import get_logger
 from app.core.time import ist_today, utc_now, valid_reattempt_dates_ist, validate_reattempt_date_ist
 from app.integrations.tms_client import TmsGatewayPort, TmsValidationError
 from app.models.audit_log import AuditLog
+from app.models.brand_config import BrandConfig
 from app.models.conversation import Conversation, ConversationState, TERMINAL_OR_PAUSED_STATES
 from app.models.message import Message
 from app.models.ndr_event import NdrEvent
 from app.models.opt_out import OptOut
 from app.models.shipment import Shipment
 from app.models.tms_write_outbox import OutboxStatus
+from app.schemas.tms import TmsNdrEvent
 from app.services.ndr_ingestion import NdrIngestionService
 from app.services.outbox_service import OutboxService
 
@@ -93,6 +95,15 @@ class ConversationOrchestrator:
             raise NdrNotFoundError(f"No NDR found in TMS for AWB {awb}")
 
         selected = next((e for e in ndr_page.data if e.status == "open"), ndr_page.data[0])
+        return await self._create_conversation_for_ndr(selected)
+
+    async def initiate_outreach_for_ndr(self, selected: TmsNdrEvent) -> tuple[Conversation, list[str]]:
+        """Start (or return existing) customer conversation directly from a polled or webhook NDR."""
+        return await self._create_conversation_for_ndr(selected)
+
+    async def _create_conversation_for_ndr(
+        self, selected: TmsNdrEvent
+    ) -> tuple[Conversation, list[str]]:
         ingestion = await NdrIngestionService(self.session).ingest_event(selected)
 
         existing = (
@@ -268,6 +279,29 @@ class ConversationOrchestrator:
         await self.session.commit()
         return replies
 
+    async def _is_brand_action_allowed(
+        self, brand_name: str, intent: str
+    ) -> tuple[bool, list[str]]:
+        """Check BrandConfig.allowed_actions without ever weakening mandatory safety policies."""
+        cfg = (
+            await self.session.execute(
+                select(BrandConfig).where(BrandConfig.brand_name == brand_name)
+            )
+        ).scalar_one_or_none()
+        if cfg is None or not cfg.allowed_actions:
+            return True, ["reattempt", "address_update", "payment-mode", "rto"]
+        intent_to_actions = {
+            "reattempt": {"reattempt"},
+            "address_update": {"address_update", "address"},
+            "prepaid": {"payment-mode", "prepaid"},
+            "rto": {"rto"},
+        }
+        required = intent_to_actions.get(intent)
+        if not required:
+            return True, list(cfg.allowed_actions)
+        allowed_set = {str(a).strip() for a in cfg.allowed_actions}
+        return bool(allowed_set & required), list(cfg.allowed_actions)
+
     async def _apply_intent(
         self,
         conv: Conversation,
@@ -338,6 +372,20 @@ class ConversationOrchestrator:
             ConversationState.COLLECTING_PAYMENT_CONFIRMATION.value,
         }:
             return await self._execute_confirmed_draft(conv, shipment, ndr_event, lang)
+
+        if nlu.intent in {"reattempt", "address_update", "prepaid", "rto"}:
+            allowed, allowed_list = await self._is_brand_action_allowed(shipment.brand, nlu.intent)
+            if not allowed:
+                conv.state = ConversationState.AWAITING_CUSTOMER.value
+                options = ", ".join(allowed_list) if allowed_list else "operations assistance"
+                return [
+                    localized_text(
+                        "action_not_available",
+                        lang,
+                        brand=shipment.brand,
+                        options=options,
+                    )
+                ]
 
         if nlu.intent == "reattempt":
             return await self._handle_reattempt_flow(conv, nlu, lang)
@@ -562,6 +610,10 @@ class ConversationOrchestrator:
                 valid_dates_str = ", ".join(d.isoformat() for d in valid_reattempt_dates_ist())
                 return [localized_text("reject_date_window", lang, valid_dates=valid_dates_str)]
             return [localized_text("ask_clarification", lang)]
+
+        if outbox.status == OutboxStatus.PENDING.value:
+            conv.state = ConversationState.ACTION_PENDING.value
+            return [localized_text("action_pending_retry", lang)]
 
         if outbox.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value:
             conv.state = ConversationState.HUMAN_HANDOFF.value

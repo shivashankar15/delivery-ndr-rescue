@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes import chat as chat_routes
 from app.api.routes import eval as eval_routes
 from app.api.routes import health as health_routes
 from app.api.routes import ops as ops_routes
+from app.api.routes import webhooks as webhook_routes
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import AsyncSessionLocal, create_engine_and_sessionmaker
@@ -14,6 +16,7 @@ from app.integrations.rust_gateway_client import build_tms_client, check_gateway
 from app.integrations.tms_client import PriorityRateLimiter, TmsGatewayPort
 from app.services.outbox_service import OutboxService
 from app.workers.ndr_poller import NdrPoller
+from app.workers.outbox_worker import OutboxRetryWorker
 from app.workers.reminder_worker import ReminderWorker
 
 logger = get_logger(__name__)
@@ -32,13 +35,16 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         app.state.eval_tms_keys = {}
         app.state.ndr_poller = None
         app.state.reminder_worker = None
+        app.state.outbox_worker = None
         app.state.startup_recovery_done = False
         app.state.recovery_runs = 0
 
         poller_task: asyncio.Task[None] | None = None
         reminder_task: asyncio.Task[None] | None = None
+        outbox_task: asyncio.Task[None] | None = None
         recovery_task: asyncio.Task[None] | None = None
         poller_client: TmsGatewayPort | None = None
+        outbox_client: TmsGatewayPort | None = None
         recovery_stop_event = asyncio.Event()
         recovery_lock = asyncio.Lock()
 
@@ -129,6 +135,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 on_gateway_ready=_run_startup_recovery
                 if settings.tms_gateway_mode == "rust"
                 else None,
+                auto_outreach_enabled=settings.ndr_auto_outreach_enabled,
             )
             app.state.ndr_poller = poller
             poller_task = asyncio.create_task(poller.run_forever())
@@ -142,6 +149,21 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             app.state.reminder_worker = reminder_worker
             reminder_task = asyncio.create_task(reminder_worker.run_forever())
 
+        if settings.outbox_worker_enabled and settings.tms_api_key:
+            limiter = app.state.tms_rate_limiters[settings.tms_api_key]
+            outbox_client = build_tms_client(
+                settings.tms_api_key, rate_limiter=limiter, settings=settings
+            )
+            outbox_worker = OutboxRetryWorker(
+                app_session_factory if custom_settings is not None else AsyncSessionLocal,
+                outbox_client,
+                poll_interval_seconds=settings.outbox_poll_interval_seconds,
+                min_inflight_age_seconds=settings.outbox_inflight_stale_seconds,
+                readiness_check=_gateway_ready if settings.tms_gateway_mode == "rust" else None,
+            )
+            app.state.outbox_worker = outbox_worker
+            outbox_task = asyncio.create_task(outbox_worker.run_forever())
+
         try:
             yield
         finally:
@@ -150,7 +172,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 app.state.ndr_poller.request_stop()
             if app.state.reminder_worker is not None:
                 app.state.reminder_worker.request_stop()
-            for task in (recovery_task, poller_task, reminder_task):
+            if app.state.outbox_worker is not None:
+                app.state.outbox_worker.request_stop()
+            for task in (recovery_task, poller_task, reminder_task, outbox_task):
                 if task is not None:
                     task.cancel()
                     try:
@@ -159,6 +183,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                         pass
             if poller_client is not None:
                 await poller_client.close()
+            if outbox_client is not None:
+                await outbox_client.close()
 
     app = FastAPI(
         title="Dellivery NDR Rescue Agent",
@@ -189,6 +215,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     app.include_router(health_routes.router)
     app.include_router(ops_routes.router)
+    app.include_router(chat_routes.router)
+    if settings.tms_webhook_enabled:
+        app.include_router(webhook_routes.router)
     if settings.eval_endpoints_enabled:
         app.include_router(eval_routes.router)
         logger.info("Evaluation endpoints enabled at /api/eval/*")

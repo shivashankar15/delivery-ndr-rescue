@@ -148,10 +148,18 @@ export function startCustomerChat(
   awb: string,
   tms_api_key?: string
 ): Promise<ChatStartResponse> {
-  return apiRequest<ChatStartResponse>("/api/ops/chat/start", {
+  return apiRequest<ChatStartResponse>("/api/chat/start", {
     method: "POST",
     body: JSON.stringify({ awb, tms_api_key: tms_api_key || undefined }),
   });
+}
+
+export function fetchCustomerChatSession(
+  conversationId: string
+): Promise<ChatStartResponse> {
+  return apiRequest<ChatStartResponse>(
+    `/api/chat/${encodeURIComponent(conversationId)}`
+  );
 }
 
 export function sendCustomerChatMessage(
@@ -159,7 +167,7 @@ export function sendCustomerChatMessage(
   text: string
 ): Promise<ChatTurnResponse> {
   return apiRequest<ChatTurnResponse>(
-    `/api/ops/chat/${encodeURIComponent(conversationId)}/messages`,
+    `/api/chat/${encodeURIComponent(conversationId)}/messages`,
     { method: "POST", body: JSON.stringify({ text }) }
   );
 }

@@ -9,6 +9,7 @@ from app.agents.language import LanguageCode, localized_text, normalize_initial_
 from app.core.logging import get_logger
 from app.core.time import utc_now
 from app.models.audit_log import AuditLog
+from app.models.brand_config import BrandConfig
 from app.models.conversation import Conversation, ConversationState
 from app.models.message import Message
 from app.models.opt_out import OptOut
@@ -61,6 +62,11 @@ class ReminderWorker:
         stats = ReminderSweepStats()
 
         async with self.session_factory() as session:
+            brand_configs = {
+                cfg.brand_name: cfg
+                for cfg in (await session.execute(select(BrandConfig))).scalars().all()
+            }
+
             # 1. Send ONE reminder where due and no customer reply yet
             stmt = (
                 select(Conversation, Shipment)
@@ -71,21 +77,26 @@ class ReminderWorker:
                     Conversation.state.in_(_REMINDABLE_STATES),
                     Shipment.opted_out.is_(False),
                     Conversation.last_customer_message_at.is_(None),
-                    or_(
-                        and_(
-                            Conversation.last_agent_message_at.is_not(None),
-                            Conversation.last_agent_message_at <= cutoff,
-                        ),
-                        and_(
-                            Conversation.last_agent_message_at.is_(None),
-                            Conversation.created_at <= cutoff,
-                        ),
-                    ),
                 )
             )
             rows = (await session.execute(stmt)).all()
 
             for conv, shipment in rows:
+                cfg = brand_configs.get(shipment.brand)
+                if cfg is not None and not cfg.reminder_enabled:
+                    continue
+                after_seconds = (
+                    cfg.reminder_after_seconds
+                    if cfg is not None and cfg.reminder_after_seconds is not None
+                    else self.reminder_after_seconds
+                )
+                effective_cutoff = now - timedelta(seconds=after_seconds)
+                ref_ts = conv.last_agent_message_at or conv.created_at
+                if ref_ts.tzinfo is None:
+                    ref_ts = ref_ts.replace(tzinfo=effective_cutoff.tzinfo)
+                if ref_ts > effective_cutoff:
+                    continue
+
                 opt_out_exists = (
                     await session.execute(
                         select(OptOut.id).where(
@@ -140,7 +151,6 @@ class ReminderWorker:
                 .where(
                     Conversation.reminder_sent.is_(True),
                     Conversation.reminder_sent_at.is_not(None),
-                    Conversation.reminder_sent_at <= cutoff,
                     Conversation.human_takeover.is_(False),
                     Conversation.state.in_(_REMINDABLE_STATES),
                     Shipment.opted_out.is_(False),
@@ -149,6 +159,20 @@ class ReminderWorker:
             )
             handoff_rows = (await session.execute(handoff_stmt)).all()
             for conv, shipment in handoff_rows:
+                cfg = brand_configs.get(shipment.brand)
+                after_seconds = (
+                    cfg.reminder_after_seconds
+                    if cfg is not None and cfg.reminder_after_seconds is not None
+                    else self.reminder_after_seconds
+                )
+                effective_cutoff = now - timedelta(seconds=after_seconds)
+                rem_ts = conv.reminder_sent_at
+                if rem_ts is None:
+                    continue
+                if rem_ts.tzinfo is None:
+                    rem_ts = rem_ts.replace(tzinfo=effective_cutoff.tzinfo)
+                if rem_ts > effective_cutoff:
+                    continue
                 conv.state = ConversationState.HUMAN_HANDOFF.value
                 conv.resolution_action = "no_reply"
                 conv.resolved_at = now

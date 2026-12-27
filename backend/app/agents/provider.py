@@ -131,6 +131,13 @@ _RTO_MARKERS = (
 )
 
 
+def _has_marker(text: str, lower: str, marker: str) -> bool:
+    """Match ASCII keywords on word boundaries so substrings like 'han' in 'change' never misfire."""
+    if marker.isascii():
+        return re.search(rf"(?<!\w){re.escape(marker)}(?!\w)", lower) is not None
+    return marker in text
+
+
 def parse_turn_deterministically(ctx: NluContext) -> NluTurnOutput:
     """
     Context-aware deterministic NLU parser using state, draft slots,
@@ -157,11 +164,18 @@ def parse_turn_deterministically(ctx: NluContext) -> NluTurnOutput:
     if any(m in lower or m in text for m in _OFFTOPIC_MARKERS):
         return NluTurnOutput(detected_language=lang, intent="redirect", requires_confirmation=False)
 
-    # 2. Confirmation check when awaiting final or payment confirmation
-    if ctx.conversation_state in {
-        ConversationState.AWAITING_FINAL_CONFIRMATION.value,
-        ConversationState.COLLECTING_PAYMENT_CONFIRMATION.value,
-    } and any(m in lower or m in text for m in _CONFIRM_MARKERS):
+    # 2. Confirmation check when awaiting final or payment confirmation (unless switching/modifying flow)
+    _switch_markers = ("change", "instead", "actually", "address", "pincode", "cancel", "rto")
+    is_modifying = any(_has_marker(text, lower, m) for m in _switch_markers)
+    if (
+        not is_modifying
+        and ctx.conversation_state
+        in {
+            ConversationState.AWAITING_FINAL_CONFIRMATION.value,
+            ConversationState.COLLECTING_PAYMENT_CONFIRMATION.value,
+        }
+        and any(_has_marker(text, lower, m) for m in _CONFIRM_MARKERS)
+    ):
         return NluTurnOutput(detected_language=lang, intent="confirm", requires_confirmation=False)
 
     # 3. Prepaid / RTO explicit intents
