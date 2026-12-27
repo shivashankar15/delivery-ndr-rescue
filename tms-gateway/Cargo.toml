@@ -1,0 +1,29 @@
+[package]
+name = "tms-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Dedicated Rust TMS Gateway for Dellivery NDR Rescue Agent"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+dashmap = "6"
+hex = "0.4"
+http = "1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+secrecy = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+wiremock = "0.6"
