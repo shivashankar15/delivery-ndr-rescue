@@ -2,10 +2,10 @@
 
 Enterprise-grade hybrid **Python FastAPI + Rust Axum + Next.js 15 + PostgreSQL 16** AI-powered Non-Delivery Report (NDR) Rescue Agent and Operations Command Center built for Dellivery's last-mile D2C logistics operations.
 
-> **Verification Transparency Note:** All automated tests across Rust (`15/15` mocked upstream + release build), Python (`53/53` SQLite unit/integration tests + `1/1` live PostgreSQL 16 migration/locking verification + `1/1` live CloudFront TMS sandbox verification), Frontend (`4/4` Node tests, `tsc --noEmit`, Next.js `8/8` build), `300/300` fallback-NLU simulated-TMS benchmark, and live 4-container Docker Compose E2E (`backend -> tms-gateway -> CloudFront -> PostgreSQL 16`) passed locally. Live cloud `GEMINI_API_KEY` inference and a live merchant pilot remain unverified (`GEMINI_API_KEY` is not configured in this environment).
+> **Verification Transparency Note:** All automated tests across Rust (`15/15` mocked upstream + release build), Python (`53/53` SQLite unit/integration tests + `1/1` live PostgreSQL 16 migration/locking verification + `1/1` live CloudFront TMS sandbox verification), Frontend (`8/8` Node tests including proxy auth & secret isolation, `tsc --noEmit`, Next.js production build), `300/300` fallback-NLU simulated-TMS benchmark, and live 4-container Docker Compose E2E (`backend -> tms-gateway -> CloudFront -> PostgreSQL 16`) passed locally. Live cloud `GEMINI_API_KEY` inference and a live merchant pilot remain unverified (`GEMINI_API_KEY` is not configured in this environment).
 
 ### Documentation Index
-- [Architecture Guide](docs/architecture.md) · [Hybrid Rust Gateway Architecture](docs/architecture/rust-hybrid-architecture.md) · [ADRs](docs/architecture/rust-architecture-decisions.md)
+- [Root Architecture Overview](ARCHITECTURE.md) · [Architecture Details](docs/architecture.md) · [Hybrid Rust Gateway Architecture](docs/architecture/rust-hybrid-architecture.md) · [ADRs](docs/architecture/rust-architecture-decisions.md)
 - [API Reference](docs/API.md) · [Rust Gateway Internal Contracts](docs/architecture/rust-gateway-api-contracts.md) · [Migration Plan](docs/architecture/rust-migration-plan.md)
 - [Deployment Guide](docs/DEPLOYMENT.md) · [Testing & Verification Report](docs/TESTING.md) · [Security Architecture](docs/SECURITY.md)
 - [Final Implementation Audit](docs/FINAL_IMPLEMENTATION_AUDIT.md) · [Final Submission Report](docs/FINAL_SUBMISSION_REPORT.md)
@@ -66,6 +66,8 @@ docker compose up -d --build
 
 ## 7. Local Development & Verification Commands
 
+Copy `.env.example` to `.env` cleanly using PowerShell (`Copy-Item .env.example .env`) — [`.env.example`](.env.example) documents all required local/production keys.
+
 ```powershell
 # Rust Gateway (requires MSVC/vcvars64 on Windows or Linux Rust 1.88+)
 cd tms-gateway
@@ -99,7 +101,36 @@ npm run typecheck
 npm run build
 ```
 
-## 8. Known Limitations
+## 8. Demo & Authentication Instructions
+- **No Hardcoded User Login / Password:** There is no username/password login screen and no hardcoded demo credentials in the repository.
+- **Operations Console (`/`, `/shipments`, `/conversations`, `/brands`):** Browser clients issue same-origin requests to `/api/ops/*` via the Next.js server-side proxy ([`frontend/lib/server-proxy.ts`](frontend/lib/server-proxy.ts)), which injects server-only `OPS_API_KEY` as `X-Ops-Key` without exposing secrets in client JavaScript (`NEXT_PUBLIC_OPS_API_KEY` is prohibited). When calling backend `/api/ops/*` directly in `APP_ENV=production`, include `X-Ops-Key: <OPS_API_KEY>` (or `Authorization: Bearer <OPS_API_KEY>`). In `APP_ENV=development` with `OPS_API_KEY` empty, `/api/ops/*` allows local testing without a header.
+- **Public Customer Chat (`/chat`):** Unauthenticated customer-facing interface routed via `/api/chat/*` (rate-limited per IP, never sends `OPS_API_KEY`).
+- **Sandbox Tenant Keys:** Create isolated Dellivery TMS sandbox credentials dynamically via `python scripts/create_sandbox_tenant.py --name my-pilot` and store in `.env` (`TMS_API_KEY`).
+
+## 9. Feature Status
+
+| Capability | Status | Details & Evidence |
+|---|---|---|
+| **5 Multilingual NDR Flows (`en`, `hi`, `hinglish`, `ta`)** | **Implemented** | Reattempt scheduling (IST Sunday/3-day checks), address/landmark/6-digit pincode updates, prepaid payment switch, RTO cancellation, mid-flow intent switching; verified via unit tests & `300/300` fallback evaluation. |
+| **Hybrid Python/Rust TMS Integration** | **Implemented** | All 8 endpoints routed through `tms-gateway` (`TMS_GATEWAY_MODE=rust`) with dual-secret auth (`X-Gateway-Token`), `25 rpm` priority rate limit, `60s` startup quarantine, `429 Retry-After`, zero `5xx` write retries, `UPSTREAM_AUTH` (`401`/`403`) separation. |
+| **Durable Outbox & Periodic Retry Worker** | **Implemented** | Deterministic `UUIDv5` `Idempotency-Key`, per-AWB async locks, PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED`, `OutboxRetryWorker` respecting `next_retry_at`, crash/stale `IN_FLIGHT` recovery. |
+| **NDR Polling, Webhooks & Human Takeover** | **Implemented** | Paginated `NdrPoller` cursor recovery, `POST /api/webhooks/tms/ndr` (`X-Webhook-Secret`), one-time `ReminderWorker`, `BrandConfig` constraints, backend-enforced human takeover/release. |
+| **Operations Console & Public `/chat`** | **Implemented** | Next.js 15 console (KPI metrics, filterable queue, timeline, takeover, brands) + same-origin BFF proxy (`/api/ops/*`, `/api/chat/*`) + Docker Compose stack. |
+| **Live Gemini Cloud NLU** | **Partial** | `GeminiNluProvider` implemented and verified with PII-scrubbed mocked unit tests; live cloud inference awaits `GEMINI_API_KEY` configuration. |
+| **WhatsApp Business / SMS Carrier Delivery** | **Unavailable** | Out of challenge scope; customer outreach runs over web `/chat` and `/api/eval/*` (pluggable channel abstraction ready). |
+| **Multi-Replica Shared Gateway Rate Limit (Redis)** | **Unavailable** | Designed in ADRs (`Phase E`) as a future multi-replica upgrade; current release runs single-replica `tms-gateway` with persistent file snapshots. |
+
+## 10. AI Usage Log
+- **Configured Model:** `GEMINI_MODEL=gemini-2.5-flash` via official `google-genai` SDK (`GeminiNluProvider` in [`backend/app/agents/provider.py`](backend/app/agents/provider.py)).
+- **AI Use Cases & Prompt Design:** Single-turn structured JSON intent classification and slot extraction (`NluTurnOutput`: `detected_language`, `intent`, slots for `day_offset`/`requested_date_iso`/`slot`/`line1`/`landmark`/`pincode`/`reason`) given conversation state, missing fields, valid IST dates, and the last 6 messages. Customer mobile numbers are scrubbed via `scrub_pii_text` before prompts are built, and prompts explicitly prohibit refunds, discounts, or free-delivery promises.
+- **Deterministic Safety & Fallback Behavior:**
+  - `STOP` opt-outs, abusive messages, and discount/refund requests are intercepted **deterministically before calling the LLM**.
+  - High-confidence deterministic parses (`>= 0.9`) bypass unnecessary LLM calls.
+  - Whenever `LLM_PROVIDER=fallback`, `GEMINI_API_KEY` is unset, or Gemini raises an error / returns invalid JSON, [`GeminiNluProvider`](backend/app/agents/provider.py) transparently falls back to `DeterministicNluProvider` without interrupting the conversation.
+  - **No Direct AI Writes:** LLM JSON never executes TMS API calls directly; `ConversationOrchestrator` validates IST dates, Sundays, 6-digit pincodes, `BrandConfig.allowed_actions`, and explicit customer confirmation before enqueueing `TmsWriteOutbox`.
+- **Limitations:** `GEMINI_API_KEY` is not provisioned in this workspace, so live Google Gemini accuracy, latency, and token cost remain unmeasured (`300/300` evaluation ran under `DeterministicNluProvider`).
+
+## 11. Known Limitations
 - **Live Gemini API (`GEMINI_API_KEY`):** Not configured in this workspace; Gemini JSON formatting and PII redaction are verified with mocked provider tests, while live cloud Gemini accuracy/latency/cost remain unmeasured.
 - **Single-Replica Gateway Rate Limiter:** `tms-gateway` uses in-memory `DashMap` + file snapshot (`RATE_LIMIT_STATE_PATH`) + `60s` startup quarantine; horizontal multi-replica Redis coordination is designed in [ADRs](docs/architecture/rust-architecture-decisions.md) but intentionally omitted here.
 - **Production Auth Defaults:** In `development`, `OPS_API_KEY` and `TMS_WEBHOOK_SECRET` default to empty strings for local DX; deploying with `APP_ENV=production` enforces non-empty secrets (`validate_production_safety`).

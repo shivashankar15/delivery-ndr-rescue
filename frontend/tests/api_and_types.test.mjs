@@ -56,7 +56,11 @@ test("ops API routes stay intact without hardcoded secrets in frontend source", 
   assert.doesNotMatch(apiTs, /AIza[0-9A-Za-z_-]{20,}|tms_live_|sk-[A-Za-z0-9]{20,}/);
 });
 
-test("Next.js standalone output is configured for Docker deployment", () => {
+test("Next.js standalone output and 0.0.0.0 binding are configured for Docker/Railway", () => {
   const nextConfig = readFrontend("next.config.ts");
   assert.match(nextConfig, /output:\s*["']standalone["']/);
+
+  const dockerfile = readFrontend("Dockerfile");
+  assert.match(dockerfile, /ENV\s+HOSTNAME=["']?0\.0\.0\.0["']?/);
+  assert.match(dockerfile, /CMD\s+\["node",\s*"server\.js"\]/);
 });
