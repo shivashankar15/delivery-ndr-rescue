@@ -7,6 +7,14 @@ Production-minded AI-powered Non-Delivery Report (NDR) Rescue Agent and Operatio
 ## 1. Project Overview
 Dellivery NDR Rescue automates multilingual customer outreach on chat within minutes of a failed Cash-on-Delivery (COD) attempt, resolves fixable delivery failures through deterministic policy validation and idempotent Transport Management System (TMS) write-backs, and gives the Gurugram operations desk a unified command center with real-time human takeover.
 
+> **Status Note:** This is a completed engineering challenge prototype verified against the Dellivery TMS sandbox and local evaluation harness. It has **not** been deployed to production or run in a live 4-week merchant pilot.
+
+### Documentation Index
+- [Discovery Report](docs/discovery.md) · [Implementation Plan](docs/implementation-plan.md) · [Architecture](docs/architecture.md)
+- [API Contracts](docs/api-contracts.md) · [Operations Console Guide](docs/ops-console.md)
+- [Final Audit Report](docs/final-audit-report.md) · [300-Case Evaluation Report](docs/evaluation-report.md) · [Requirement Traceability](docs/requirement-traceability.md)
+- [5-Minute Demo Script](docs/demo-script.md) · [FDE Technical Walkthrough](docs/fde-walkthrough.md)
+
 ## 2. Business Problem
 - **~18%** of COD shipments fail on the first delivery attempt, generating an NDR event.
 - Dellivery's 40-person NDR desk manually calls from spreadsheets, reaching only **~35%** of customers—often after couriers already trigger Return-to-Origin (RTO).
@@ -173,18 +181,20 @@ Open `http://localhost:3000/` (Ops Console) and `http://localhost:3000/chat` (Cu
 ## 21. Running Tests
 ```powershell
 cd backend
-# Unit & failure-injection suite (31 tests, mocked TMS)
+# Unit, contract, and failure-injection suite (32 tests, mocked TMS)
 .\.venv\Scripts\pytest.exe -m "not integration" -v
 
-# Live TMS sandbox integration test
+# Live TMS sandbox integration test (1 test against live sandbox)
 $env:RUN_SANDBOX_TESTS="1"; .\.venv\Scripts\pytest.exe -m integration -v
 ```
 
 ## 22. Running the 300-Case Evaluation
 ```powershell
 cd backend
+$env:LLM_PROVIDER="fallback"
 .\.venv\Scripts\python.exe -m app.evaluation.runner --dataset <path-to-sample_conversations.jsonl> --report eval_report.json
 ```
+Measured **300/300 (100.0%)** using `DeterministicNluProvider` (`LLM_PROVIDER=fallback`) against the local simulated TMS transport (`InMemorySandboxTmsTransport`). This measures deterministic policy, state machine, language routing, and write-back orchestration—it does **not** represent live Gemini LLM accuracy or latency.
 
 ## 23. Docker Deployment
 ```powershell
@@ -193,8 +203,13 @@ docker compose up --build
 Starts PostgreSQL 16 (`db`), FastAPI (`backend` running `alembic upgrade head` on startup), and Next.js (`frontend`).
 
 ## 24. Known Limitations & Test Scope
-- **Tested & Verified:** 31/31 backend unit & failure-injection tests (SQLite async + mocked TMS), 1/1 live Dellivery TMS sandbox integration test, 300/300 gold conversation benchmark (`LLM_PROVIDER=fallback` + local simulated TMS transport), Alembic `0001`–`0003` on SQLite, Next.js production build (`npm run build`), and live FastAPI + Next.js + TMS sandbox E2E UI capture.
+- **Tested & Verified:**
+  - **32/32** backend unit, eval-contract, and failure-injection tests (`pytest -m "not integration"`, SQLite async + mocked TMS).
+  - **1/1** live Dellivery TMS sandbox integration test (`pytest -m integration`, 33 total automated tests).
+  - **300/300** gold conversation benchmark in **fallback NLU mode (`LLM_PROVIDER=fallback`) with local simulated TMS (`InMemorySandboxTmsTransport`)** — not live Gemini performance.
+  - Alembic migrations `0001`–`0003` on SQLite async, Next.js production build (`npm run build`), and live FastAPI + Next.js + TMS sandbox E2E UI capture.
 - **Not Yet Executed Live (Blocked by Host Environment):**
   - **PostgreSQL / Docker Compose Live Execution:** Docker Desktop daemon was not running on the verification host, so live PostgreSQL migrations and `SELECT ... FOR UPDATE` row locking were not executed against a live Postgres server.
-  - **Live Gemini API Benchmark:** `GEMINI_API_KEY` was not configured; Gemini structured JSON parsing and PII scrubbing were verified with mocked provider responses, while live Gemini latency/token cost remain unmeasured.
+  - **Live Gemini API Benchmark:** `GEMINI_API_KEY` was not configured; Gemini structured JSON parsing and PII scrubbing were verified with mocked provider responses, while live Gemini accuracy, latency, and token cost remain unmeasured.
+  - **Production Deployment & Pilot Metrics:** Not yet deployed to production; business pilot outcomes (`RTO < 24%`, `> 70%` reattempt success, `< INR 10/rescue`) are design targets, not measured live pilot results.
   - **Horizontal Multi-Worker Locking:** `_CONV_LOCKS` and `eval_tms_keys` are in-process; multi-replica production deployments should run single-worker per shard or move eval-key/turn locks to Redis.

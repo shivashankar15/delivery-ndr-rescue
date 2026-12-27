@@ -18,7 +18,7 @@ Verify readiness: `curl http://localhost:8000/readyz` -> `{"status":"ready","dat
 
 ## 0:00–0:30 — Business Problem & Architecture
 - **Narrative:** Explain the baseline challenge—18% first-attempt COD failure, 35% manual reach rate, and 31% pilot RTO costing INR 150–200 per RTO.
-- **Show:** Architecture overview in [README.md](file:///C:/Users/SHIVASHANKAR%20B%20S/Desktop/TMS/README.md) — highlight strict separation between deterministic logistics policy (IST rules, pincode validation, `STOP`, outbox idempotency) and AI NLU.
+- **Show:** Architecture overview in [README.md](../README.md) — highlight strict separation between deterministic logistics policy (IST rules, pincode validation, `STOP`, outbox idempotency) and AI NLU.
 
 ## 0:30–1:15 — Live NDR Shipment Queue & Dashboard
 - **Open:** `http://localhost:3000/` (Operations Overview) and `http://localhost:3000/shipments` (Live NDR Queue).
@@ -64,4 +64,4 @@ Verify readiness: `curl http://localhost:8000/readyz` -> `{"status":"ready","dat
   - `25 req/min` shared priority token bucket (`429 Retry-After` + `5xx` backoff).
   - Timeout reconciliation via `GET /v1/shipments/{awb}` + crash recovery on startup (`reconcile_pending_outbox`).
   - `STOP` immediate opt-out (`POST /opt-out` + permanent local suppression even when TMS keeps open-NDR status).
-  - 300-case automated evaluation benchmark: **300/300 (100%)** deterministic gold-outcome pass.
+  - 300-case automated evaluation benchmark: **300/300 (100%)** using deterministic fallback NLU (`LLM_PROVIDER=fallback`) and local simulated TMS transport.
