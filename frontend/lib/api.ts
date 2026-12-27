@@ -10,16 +10,11 @@ import type {
   ShipmentTimeline,
 } from "@/types";
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
-const OPS_API_KEY = process.env.NEXT_PUBLIC_OPS_API_KEY;
-
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
+  const res = await fetch(path, {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      ...(OPS_API_KEY ? { "X-Ops-Key": OPS_API_KEY } : {}),
       ...(init?.headers ?? {}),
     },
     cache: "no-store",
