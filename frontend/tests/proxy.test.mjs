@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 
 import { proxyBackendRequest } from "../lib/server-proxy.ts";
@@ -138,6 +139,93 @@ test("proxy preserves upstream error status & Retry-After and sanitizes 502 netw
     );
     assert.equal(respBadPath.status, 400);
   } finally {
+    if (prevUrl === undefined) delete process.env.BACKEND_INTERNAL_URL;
+    else process.env.BACKEND_INTERNAL_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.OPS_API_KEY;
+    else process.env.OPS_API_KEY = prevKey;
+  }
+});
+
+test("proxy normalizes missing scheme, logs sanitized ECONNREFUSED diagnostics, and reaches dual-stack backend over IPv6/IPv4", async () => {
+  const prevUrl = process.env.BACKEND_INTERNAL_URL;
+  const prevKey = process.env.OPS_API_KEY;
+  const prevError = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args.join(" "));
+
+  try {
+    // 1. Missing http:// scheme normalizes cleanly
+    process.env.BACKEND_INTERNAL_URL = "delivery-ndr-rescue.railway.internal:8000";
+    process.env.OPS_API_KEY = "super-secret-ops-token";
+
+    let capturedUrl = "";
+    const okResp = await proxyBackendRequest(
+      new Request("https://deliveryndrrescue.up.railway.app/api/ops/metrics"),
+      "ops",
+      ["metrics"],
+      async (url) => {
+        capturedUrl = String(url);
+        return new Response("{}", { status: 200 });
+      }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(
+      capturedUrl,
+      "http://delivery-ndr-rescue.railway.internal:8000/api/ops/metrics"
+    );
+
+    // 2. IPv6 ECONNREFUSED failure returns 502 and logs errorCode/host WITHOUT leaking OPS_API_KEY
+    const errWithCause = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("connect ECONNREFUSED fd12::1:8000"), {
+        code: "ECONNREFUSED",
+      }),
+    });
+    const resp502 = await proxyBackendRequest(
+      new Request("https://deliveryndrrescue.up.railway.app/api/ops/metrics"),
+      "ops",
+      ["metrics"],
+      async () => {
+        throw errWithCause;
+      }
+    );
+    assert.equal(resp502.status, 502);
+    assert.deepEqual(await resp502.json(), {
+      detail: "Upstream backend service unavailable",
+    });
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], /ECONNREFUSED/);
+    assert.match(logged[0], /delivery-ndr-rescue\.railway\.internal:8000/);
+    assert.doesNotMatch(logged[0], /super-secret-ops-token/);
+
+    // 3. Real socket roundtrip over IPv6 loopback [::1] verifies Node fetch + proxy end-to-end
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          path: req.url,
+          opsKeyHeader: req.headers["x-ops-key"] ?? null,
+        })
+      );
+    });
+    await new Promise((resolve) => srv.listen(0, "::1", resolve));
+    const addr = srv.address();
+    process.env.BACKEND_INTERNAL_URL = `http://[::1]:${addr.port}`;
+    try {
+      const liveResp = await proxyBackendRequest(
+        new Request("https://deliveryndrrescue.up.railway.app/api/ops/metrics"),
+        "ops",
+        ["metrics"]
+      );
+      assert.equal(liveResp.status, 200);
+      assert.deepEqual(await liveResp.json(), {
+        path: "/api/ops/metrics",
+        opsKeyHeader: "super-secret-ops-token",
+      });
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  } finally {
+    console.error = prevError;
     if (prevUrl === undefined) delete process.env.BACKEND_INTERNAL_URL;
     else process.env.BACKEND_INTERNAL_URL = prevUrl;
     if (prevKey === undefined) delete process.env.OPS_API_KEY;

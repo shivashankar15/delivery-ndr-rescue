@@ -3,11 +3,17 @@ const SAFE_SEGMENT_PATTERN = /^(?!\.\.?$)[^\\/]+$/;
 export type ProxyPrefix = "ops" | "chat";
 
 function getBackendInternalUrl(): string {
-  const raw =
+  const raw = (
     process.env.BACKEND_INTERNAL_URL ||
     process.env.NEXT_PUBLIC_API_BASE_URL ||
-    "http://localhost:8000";
-  return raw.trim().replace(/\/+$/, "");
+    "http://localhost:8000"
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(raw)) {
+    return `http://${raw}`;
+  }
+  return raw;
 }
 
 function jsonError(status: number, detail: string): Response {
@@ -59,10 +65,20 @@ export async function proxyBackendRequest(
     return jsonError(400, "Invalid path segment");
   }
 
-  const reqUrl = new URL(req.url);
-  const baseUrl = getBackendInternalUrl();
-  const suffix = encodedPath ? `/${encodedPath}` : "";
-  const targetUrl = `${baseUrl}/api/${prefix}${suffix}${reqUrl.search}`;
+  let targetUrl: string;
+  let parsedTargetHost = "";
+  let parsedTargetPath = "";
+  try {
+    const reqUrl = new URL(req.url);
+    const baseUrl = getBackendInternalUrl();
+    const suffix = encodedPath ? `/${encodedPath}` : "";
+    targetUrl = `${baseUrl}/api/${prefix}${suffix}${reqUrl.search}`;
+    const parsedTarget = new URL(targetUrl);
+    parsedTargetHost = parsedTarget.host;
+    parsedTargetPath = parsedTarget.pathname;
+  } catch {
+    return jsonError(502, "Upstream backend service unavailable");
+  }
 
   const outboundHeaders = new Headers();
   const contentType = req.headers.get("content-type");
@@ -101,7 +117,18 @@ export async function proxyBackendRequest(
       cache: "no-store",
       signal: AbortSignal.timeout(30_000),
     });
-  } catch {
+  } catch (err) {
+    const errObj = err as Error & { cause?: { code?: string; message?: string } };
+    console.error(
+      "[server-proxy] upstream backend request failed",
+      JSON.stringify({
+        prefix,
+        targetHost: parsedTargetHost,
+        path: parsedTargetPath,
+        errorName: errObj?.name ?? "UnknownError",
+        errorCode: errObj?.cause?.code ?? null,
+      })
+    );
     return jsonError(502, "Upstream backend service unavailable");
   }
 
