@@ -39,6 +39,7 @@ export function LanguageBadge({ lang }: { lang: string | null | undefined }) {
     hi: "Hindi",
     hinglish: "Hinglish",
     ta: "Tamil",
+    kn: "Kannada",
   };
   return (
     <span className="inline-flex items-center rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">

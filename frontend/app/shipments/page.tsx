@@ -214,6 +214,7 @@ export default function ShipmentsQueuePage() {
           <option value="hi">Hindi</option>
           <option value="hinglish">Hinglish</option>
           <option value="ta">Tamil</option>
+          <option value="kn">Kannada</option>
         </select>
 
         <select

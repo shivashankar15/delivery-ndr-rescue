@@ -219,8 +219,8 @@ class BrandConfigResponse(BaseModel):
 
 class BrandConfigUpdateRequest(BaseModel):
     tone: Literal["empathetic_concise", "formal", "friendly"] = "empathetic_concise"
-    supported_languages: list[Literal["en", "hi", "hinglish", "ta"]] = Field(
-        default_factory=lambda: ["en", "hi", "hinglish", "ta"], min_length=1
+    supported_languages: list[Literal["en", "hi", "hinglish", "ta", "kn"]] = Field(
+        default_factory=lambda: ["en", "hi", "hinglish", "ta", "kn"], min_length=1
     )
     allowed_actions: list[Literal["reattempt", "address_update", "payment-mode", "rto"]] = Field(
         default_factory=lambda: ["reattempt", "address_update", "payment-mode", "rto"], min_length=1

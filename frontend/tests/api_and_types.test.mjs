@@ -40,6 +40,14 @@ test("customer web chat routes are decoupled from /api/ops/* admin credentials",
   const chatPage = readFrontend("app/chat/page.tsx");
   assert.match(chatPage, /fetchCustomerChatSession/);
   assert.doesNotMatch(chatPage, /fetchConversationDetail/);
+  assert.match(chatPage, /pendingMessage/);
+  assert.match(chatPage, /refetchInterval:\s*sending\s*\?\s*false\s*:\s*3000/);
+
+  const typesTs = readFrontend("types/index.ts");
+  assert.match(typesTs, /"kn"/);
+
+  const badgeTsx = readFrontend("components/StatusBadge.tsx");
+  assert.match(badgeTsx, /kn:\s*"Kannada"/);
 });
 
 test("ops API routes stay intact without hardcoded secrets in frontend source", () => {

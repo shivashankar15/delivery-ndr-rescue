@@ -14,7 +14,9 @@ from app.agents.language import (
     detect_language,
     localized_text,
     normalize_initial_language,
+    reply_matches_language_script,
 )
+from app.agents.policy import reply_claims_tms_completion, reply_violates_no_promise_policy
 from app.agents.provider import BaseNluProvider, NluContext, NluTurnOutput, get_nlu_provider
 from app.core.logging import get_logger
 from app.core.time import ist_today, utc_now, valid_reattempt_dates_ist, validate_reattempt_date_ist
@@ -200,7 +202,6 @@ class ConversationOrchestrator:
         now = utc_now()
         conv.turn_count += 1
         conv.last_customer_message_at = now
-        turn_base = conv.turn_count * 2
         detected_lang = detect_language(text, fallback=conv.detected_language)
 
         # Load prior messages before appending latest so NLU gets full history context
@@ -208,9 +209,16 @@ class ConversationOrchestrator:
             await self.session.execute(
                 select(Message)
                 .where(Message.conversation_id == conv.id)
-                .order_by(Message.turn_index)
+                .order_by(Message.turn_index, Message.created_at)
             )
         ).scalars().all()
+        max_turn = max((m.turn_index for m in prior_msgs), default=0)
+        customer_turn_index = max_turn + 1
+        ai_turn_base = max_turn + 2
+        last_ai_msg = next(
+            (m.content for m in reversed(prior_msgs) if m.sender == "AI"),
+            None,
+        )
 
         self.session.add(
             Message(
@@ -218,7 +226,7 @@ class ConversationOrchestrator:
                 sender="CUSTOMER",
                 content=text,
                 language=detected_lang,
-                turn_index=turn_base - 1,
+                turn_index=customer_turn_index,
             )
         )
 
@@ -250,8 +258,13 @@ class ConversationOrchestrator:
             missing_fields=self._compute_missing_fields(ndr_event.reason_code, conv.draft_action_json),
         )
 
+        prev_lang = conv.detected_language
         nlu: NluTurnOutput = await self.nlu_provider.analyze_turn(ctx)
-        lang: LanguageCode = nlu.detected_language
+        lang: LanguageCode = (
+            (nlu.target_language or nlu.detected_language)
+            if nlu.intent == "language_switch"
+            else nlu.detected_language
+        )
         conv.detected_language = lang
         conv.llm_tokens_in += nlu.tokens_in
         conv.llm_tokens_out += nlu.tokens_out
@@ -260,7 +273,15 @@ class ConversationOrchestrator:
             + (Decimal(nlu.tokens_out) / Decimal(1000)) * _INR_PER_1K_OUTPUT_TOKENS
         )
 
-        replies = await self._apply_intent(conv, shipment, ndr_event, nlu, lang)
+        replies = await self._apply_intent(
+            conv,
+            shipment,
+            ndr_event,
+            nlu,
+            lang,
+            prev_lang=prev_lang,
+            last_ai_msg=last_ai_msg,
+        )
 
         for idx, reply in enumerate(replies):
             self.session.add(
@@ -269,7 +290,7 @@ class ConversationOrchestrator:
                     sender="AI",
                     content=reply,
                     language=lang,
-                    turn_index=turn_base + idx,
+                    turn_index=ai_turn_base + idx,
                 )
             )
         if replies:
@@ -302,6 +323,108 @@ class ConversationOrchestrator:
         allowed_set = {str(a).strip() for a in cfg.allowed_actions}
         return bool(allowed_set & required), list(cfg.allowed_actions)
 
+    @staticmethod
+    def _usable_nlu_reply(
+        reply_text: str | None,
+        lang: LanguageCode,
+        last_ai_msg: str | None,
+    ) -> str | None:
+        if not reply_text or not reply_text.strip():
+            return None
+        candidate = reply_text.strip()
+        if last_ai_msg and candidate == last_ai_msg.strip():
+            return None
+        if (
+            reply_violates_no_promise_policy(candidate)
+            or reply_claims_tms_completion(candidate)
+            or not reply_matches_language_script(candidate, lang)
+        ):
+            return None
+        return candidate
+
+    @staticmethod
+    def _build_contextual_continuation(
+        conv: Conversation,
+        shipment: Shipment,
+        ndr_event: NdrEvent,
+        lang: LanguageCode,
+    ) -> str:
+        draft = dict(conv.draft_action_json or {})
+        action = draft.get("action")
+        valid_dates_str = ", ".join(d.isoformat() for d in valid_reattempt_dates_ist())
+
+        if conv.state == ConversationState.AWAITING_FINAL_CONFIRMATION.value:
+            if action == "reattempt" and draft.get("date") and draft.get("slot"):
+                return localized_text(
+                    "confirm_reattempt",
+                    lang,
+                    date=str(draft["date"]),
+                    slot=str(draft["slot"]),
+                )
+            if (
+                action == "address_update"
+                and draft.get("line1")
+                and draft.get("landmark")
+                and draft.get("pincode")
+            ):
+                return localized_text(
+                    "confirm_address",
+                    lang,
+                    line1=str(draft["line1"]),
+                    landmark=str(draft["landmark"]),
+                    pincode=str(draft["pincode"]),
+                )
+            if action == "payment-mode":
+                return localized_text("confirm_prepaid", lang)
+            if action == "rto":
+                return localized_text("confirm_rto", lang)
+
+        if conv.state == ConversationState.COLLECTING_PAYMENT_CONFIRMATION.value:
+            return localized_text("confirm_prepaid", lang)
+
+        if conv.state == ConversationState.COLLECTING_SLOT.value:
+            if draft.get("date") and not draft.get("slot"):
+                return localized_text("need_slot", lang, date=str(draft["date"]))
+            if draft.get("slot") and not draft.get("date"):
+                return localized_text(
+                    "need_date",
+                    lang,
+                    slot=str(draft["slot"]),
+                    valid_dates=valid_dates_str,
+                )
+            return build_initial_outreach(
+                brand=shipment.brand,
+                awb=conv.awb,
+                reason_code="FUTURE_DELIVERY_REQUESTED",
+                cod_amount=shipment.cod_amount,
+                language=lang,
+                include_greeting=False,
+            )
+
+        if conv.state == ConversationState.COLLECTING_LANDMARK.value:
+            return localized_text("need_landmark", lang)
+
+        if conv.state == ConversationState.COLLECTING_ADDRESS.value:
+            if not draft.get("line1"):
+                return localized_text("need_address_line1", lang)
+            if not draft.get("landmark"):
+                return localized_text("need_landmark", lang)
+            if not draft.get("pincode"):
+                return localized_text("need_pincode", lang)
+            return localized_text("need_address_line1", lang)
+
+        if conv.state == ConversationState.ACTION_PENDING.value:
+            return localized_text("action_pending_retry", lang)
+
+        return build_initial_outreach(
+            brand=shipment.brand,
+            awb=conv.awb,
+            reason_code=ndr_event.reason_code,
+            cod_amount=shipment.cod_amount,
+            language=lang,
+            include_greeting=False,
+        )
+
     async def _apply_intent(
         self,
         conv: Conversation,
@@ -309,6 +432,9 @@ class ConversationOrchestrator:
         ndr_event: NdrEvent,
         nlu: NluTurnOutput,
         lang: LanguageCode,
+        *,
+        prev_lang: str | None = None,
+        last_ai_msg: str | None = None,
     ) -> list[str]:
         if nlu.intent == "opt_out":
             shipment.opted_out = True
@@ -367,6 +493,38 @@ class ConversationOrchestrator:
             conv.state = ConversationState.AWAITING_CUSTOMER.value
             return [localized_text("redirect", lang)]
 
+        if nlu.intent == "language_switch":
+            self.session.add(
+                AuditLog(
+                    entity_type="conversation",
+                    entity_id=str(conv.id),
+                    event_type="LANGUAGE_SWITCHED",
+                    actor="CUSTOMER",
+                    metadata_json={"from_language": prev_lang, "to_language": lang, "state": conv.state},
+                )
+            )
+            usable = self._usable_nlu_reply(nlu.reply_text, lang, last_ai_msg)
+            if usable:
+                return [usable]
+            ack = localized_text("language_switched", lang)
+            continuation = self._build_contextual_continuation(conv, shipment, ndr_event, lang)
+            reply = f"{ack} {continuation}"
+            if last_ai_msg and reply.strip() == last_ai_msg.strip():
+                alt = localized_text("ask_clarification_alt", lang, brand=shipment.brand, awb=conv.awb)
+                reply = f"{ack} {alt}"
+            return [reply]
+
+        if nlu.intent == "greeting":
+            usable = self._usable_nlu_reply(nlu.reply_text, lang, last_ai_msg)
+            if usable:
+                return [usable]
+            greet = localized_text("greeting_ack", lang, brand=shipment.brand, awb=conv.awb)
+            continuation = self._build_contextual_continuation(conv, shipment, ndr_event, lang)
+            reply = f"{greet} {continuation}"
+            if last_ai_msg and reply.strip() == last_ai_msg.strip():
+                reply = localized_text("ask_clarification_alt", lang, brand=shipment.brand, awb=conv.awb)
+            return [reply]
+
         if nlu.intent == "confirm" and conv.state in {
             ConversationState.AWAITING_FINAL_CONFIRMATION.value,
             ConversationState.COLLECTING_PAYMENT_CONFIRMATION.value,
@@ -416,8 +574,21 @@ class ConversationOrchestrator:
             conv.resolution_action = "escalated_unclear"
             return [localized_text("escalated_review", lang)]
 
+        usable = self._usable_nlu_reply(nlu.reply_text, lang, last_ai_msg)
+        if usable:
+            return [usable]
+
+        if conv.state not in {ConversationState.INITIATED.value, ConversationState.AWAITING_CUSTOMER.value}:
+            reply = self._build_contextual_continuation(conv, shipment, ndr_event, lang)
+            if last_ai_msg and reply.strip() == last_ai_msg.strip():
+                reply = f"{localized_text('greeting_ack', lang, brand=shipment.brand, awb=conv.awb)} {reply}"
+            return [reply]
+
         conv.state = ConversationState.AWAITING_CUSTOMER.value
-        return [localized_text("ask_clarification", lang)]
+        reply = localized_text("ask_clarification", lang)
+        if last_ai_msg and reply.strip() == last_ai_msg.strip():
+            reply = localized_text("ask_clarification_alt", lang, brand=shipment.brand, awb=conv.awb)
+        return [reply]
 
     async def _handle_reattempt_flow(
         self, conv: Conversation, nlu: NluTurnOutput, lang: LanguageCode

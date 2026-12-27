@@ -1,7 +1,7 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { Send, Loader2, ShieldAlert, Package } from "lucide-react";
 import {
   fetchCustomerChatSession,
@@ -10,9 +10,10 @@ import {
   startCustomerChat,
 } from "@/lib/api";
 import { LanguageBadge, StatusBadge } from "@/components/StatusBadge";
-import type { MessageItem } from "@/types";
+import type { ChatStartResponse, MessageItem } from "@/types";
 
 export default function CustomerWebChatPage() {
+  const queryClient = useQueryClient();
   const [awbInput, setAwbInput] = useState("");
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [chatMeta, setChatMeta] = useState<{
@@ -24,10 +25,12 @@ export default function CustomerWebChatPage() {
     human_takeover: boolean;
   } | null>(null);
   const [localMessages, setLocalMessages] = useState<MessageItem[]>([]);
+  const [pendingMessage, setPendingMessage] = useState<MessageItem | null>(null);
   const [messageInput, setMessageInput] = useState("");
   const [starting, setStarting] = useState(false);
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const sampleShipmentsQuery = useQuery({
     queryKey: ["chat-sample-shipments"],
@@ -40,19 +43,28 @@ export default function CustomerWebChatPage() {
     queryKey: ["chat-live-conv", conversationId],
     queryFn: () => fetchCustomerChatSession(conversationId!),
     enabled: Boolean(conversationId),
-    refetchInterval: 3000,
+    refetchInterval: sending ? false : 3000,
   });
 
-  const displayMessages = liveConvQuery.data?.messages ?? localMessages;
+  const serverMessages = liveConvQuery.data?.messages ?? localMessages;
+  const displayMessages = pendingMessage
+    ? [...serverMessages, pendingMessage]
+    : serverMessages;
   const currentState = liveConvQuery.data?.state ?? chatMeta?.state ?? "INITIATED";
   const currentLang = liveConvQuery.data?.detected_language ?? chatMeta?.language ?? "en";
   const isHumanTakeover =
     liveConvQuery.data?.human_takeover ?? chatMeta?.human_takeover ?? false;
   const isTerminal = currentState === "OPTED_OUT" || currentState === "CLOSED";
 
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [displayMessages.length, sending]);
+
   async function handleStart(targetAwb: string) {
     if (!targetAwb.trim()) return;
     setErrorMsg(null);
+    setPendingMessage(null);
+    setMessageInput("");
     setStarting(true);
     try {
       const res = await startCustomerChat(targetAwb.trim());
@@ -66,6 +78,10 @@ export default function CustomerWebChatPage() {
         human_takeover: res.human_takeover,
       });
       setLocalMessages(res.messages);
+      queryClient.setQueryData<ChatStartResponse>(
+        ["chat-live-conv", res.conversation_id],
+        res
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to start chat");
     } finally {
@@ -80,15 +96,17 @@ export default function CustomerWebChatPage() {
     setMessageInput("");
     setErrorMsg(null);
 
+    await queryClient.cancelQueries({ queryKey: ["chat-live-conv", conversationId] });
+
     const optimistic: MessageItem = {
       id: `local-${Date.now()}`,
       sender: "CUSTOMER",
       content: text,
       language: currentLang,
-      turn_index: displayMessages.length + 1,
+      turn_index: serverMessages.length + 1,
       created_at: new Date().toISOString(),
     };
-    setLocalMessages((prev) => [...prev, optimistic]);
+    setPendingMessage(optimistic);
     setSending(true);
     try {
       const res = await sendCustomerChatMessage(conversationId, text);
@@ -102,11 +120,30 @@ export default function CustomerWebChatPage() {
             }
           : prev
       );
-      if (res.replies.length > 0) {
-        setLocalMessages((prev) => [...prev, ...res.replies]);
-      }
+      const confirmedCustomer: MessageItem = {
+        ...optimistic,
+        language: res.detected_language,
+      };
+      const mergedMessages = [...serverMessages, confirmedCustomer, ...res.replies];
+      setLocalMessages(mergedMessages);
+      queryClient.setQueryData<ChatStartResponse | undefined>(
+        ["chat-live-conv", conversationId],
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                state: res.state,
+                detected_language: res.detected_language,
+                human_takeover: res.human_takeover,
+                messages: mergedMessages,
+              }
+            : prev
+      );
+      setPendingMessage(null);
       await liveConvQuery.refetch();
     } catch (err) {
+      setPendingMessage(null);
+      setMessageInput(text);
       setErrorMsg(err instanceof Error ? err.message : "Failed to send message");
     } finally {
       setSending(false);
@@ -200,7 +237,11 @@ export default function CustomerWebChatPage() {
               type="button"
               onClick={() => {
                 setConversationId(null);
+                setChatMeta(null);
                 setLocalMessages([]);
+                setPendingMessage(null);
+                setMessageInput("");
+                setErrorMsg(null);
               }}
               className="text-[11px] text-slate-300 hover:text-white"
             >
@@ -276,6 +317,7 @@ export default function CustomerWebChatPage() {
                 </div>
               </div>
             )}
+            <div ref={messagesEndRef} />
           </div>
 
           {errorMsg && (
@@ -298,7 +340,7 @@ export default function CustomerWebChatPage() {
               <>
                 <input
                   type="text"
-                  placeholder="Type your reply in English, Hindi, Hinglish, or Tamil..."
+                  placeholder="Type your reply in English, Hindi, Hinglish, Tamil, or Kannada..."
                   value={messageInput}
                   onChange={(e) => setMessageInput(e.target.value)}
                   className="flex-1 rounded-full border border-slate-200 px-4 py-2 text-xs focus:border-teal-600 focus:outline-none"

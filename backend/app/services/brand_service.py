@@ -56,7 +56,7 @@ class BrandService:
                     BrandConfigResponse(
                         brand_name=name,
                         tone="empathetic_concise",
-                        supported_languages=["en", "hi", "hinglish", "ta"],
+                        supported_languages=["en", "hi", "hinglish", "ta", "kn"],
                         allowed_actions=["reattempt", "address_update", "payment-mode", "rto"],
                         reminder_enabled=True,
                         reminder_after_seconds=None,

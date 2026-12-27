@@ -6,7 +6,7 @@ import { Lock, Save, CheckCircle2 } from "lucide-react";
 import { fetchBrands, updateBrandConfig } from "@/lib/api";
 import type { BrandConfig, LanguageCode } from "@/types";
 
-const ALL_LANGS: LanguageCode[] = ["en", "hi", "hinglish", "ta"];
+const ALL_LANGS: LanguageCode[] = ["en", "hi", "hinglish", "ta", "kn"];
 const ALL_ACTIONS: Array<"reattempt" | "address_update" | "payment-mode" | "rto"> = [
   "reattempt",
   "address_update",

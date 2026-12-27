@@ -1,4 +1,4 @@
-export type LanguageCode = "en" | "hi" | "hinglish" | "ta";
+export type LanguageCode = "en" | "hi" | "hinglish" | "ta" | "kn";
 
 export type ConversationState =
   | "INITIATED"

@@ -15,7 +15,7 @@ class BrandConfig(Base):
     brand_name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
     tone: Mapped[str] = mapped_column(String(32), nullable=False, default="empathetic_concise")
     supported_languages: Mapped[list[str]] = mapped_column(
-        JSON, nullable=False, default=lambda: ["en", "hi", "hinglish", "ta"]
+        JSON, nullable=False, default=lambda: ["en", "hi", "hinglish", "ta", "kn"]
     )
     allowed_actions: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=lambda: ["reattempt", "address_update", "payment-mode", "rto"]

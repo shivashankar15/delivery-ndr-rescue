@@ -10,6 +10,7 @@ _STOP_PATTERNS = (
     re.compile(r"(?:bhejna\s+band\s+karo|message\s+mat\s+karo|mat\s+bhejo)", re.IGNORECASE),
     re.compile(r"(?:मैसेज\s*बंद\s*करो|संदेश\s*मत\s*भेजो|रोकें)"),
     re.compile(r"(?:செய்தி\s*அனுப்பாதீர்கள்|நிறுத்துங்கள்|niruthu|niruthunga)", re.IGNORECASE),
+    re.compile(r"(?:ಸಂದೇಶ\s*ನಿಲ್ಲಿಸಿ|ಮೆಸೇಜ್\s*ಬೇಡ|ನಿಲ್ಲಿಸಿ|nillisi|message\s+beda)", re.IGNORECASE),
 )
 
 _ABUSE_MARKERS = (
@@ -30,6 +31,8 @@ _ABUSE_MARKERS = (
     "बकवास",
     "பயனற்றவர்கள்",
     "தொல்லை",
+    "ಪ್ರಯೋಜನವಿಲ್ಲ",
+    "ತೊಂದರೆ ಕೊಡಬೇಡಿ",
 )
 
 _PROMISE_MARKERS = (
@@ -45,12 +48,22 @@ _PROMISE_MARKERS = (
     "मुफ्त",
     "தள்ளுபடி",
     "thallupadi",
+    "ರಿಯಾಯಿತಿ",
+    "ಮರುಪಾವತಿ",
 )
 
 _FORBIDDEN_REPLY_PATTERNS = (
     re.compile(r"\b\d+%\s*(?:off|discount)\b", re.IGNORECASE),
     re.compile(r"\b(?:we\s+(?:will|can)\s+(?:give|offer|provide)\s+(?:a\s+)?(?:discount|refund|free\s+delivery))\b", re.IGNORECASE),
     re.compile(r"\b(?:refund\s+(?:approved|processed|issued))\b", re.IGNORECASE),
+)
+
+_FALSE_TMS_COMPLETION_PATTERNS = (
+    re.compile(
+        r"\b(?:has\s+been\s+(?:scheduled|updated|saved|cancelled|confirmed)\s+in\s+our\s+system)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bpayment\s+link\s*:\s*https?://", re.IGNORECASE),
 )
 
 
@@ -72,6 +85,10 @@ def reply_violates_no_promise_policy(reply_text: str) -> bool:
     return any(p.search(reply_text) for p in _FORBIDDEN_REPLY_PATTERNS)
 
 
+def reply_claims_tms_completion(reply_text: str) -> bool:
+    return any(p.search(reply_text) for p in _FALSE_TMS_COMPLETION_PATTERNS)
+
+
 def parse_explicit_date_from_text(
     text: str, reference_utc: datetime | None = None
 ) -> tuple[date | None, str | None]:
@@ -83,7 +100,21 @@ def parse_explicit_date_from_text(
     today = ist_today(reference_utc)
 
     # Explicit Sunday mention
-    if any(k in lower or k in text for k in ("sunday", "itwar", "रविवार", "ஞாயிறு", "ஞாயிற்றுக்கிழமை", "nyayiru")):
+    if any(
+        k in lower or k in text
+        for k in (
+            "sunday",
+            "itwar",
+            "रविवार",
+            "ஞாயிறு",
+            "ஞாயிற்றுக்கிழமை",
+            "nyayiru",
+            "ಭಾನುವಾರ",
+            "bhanuvara",
+            "ರವಿವಾರ",
+            "ravivara",
+        )
+    ):
         # Find upcoming Sunday in IST (could be today if today is Sunday)
         days_until_sun = (6 - today.weekday()) % 7
         return today + timedelta(days=days_until_sun), "SUNDAY"
@@ -99,7 +130,20 @@ def parse_explicit_date_from_text(
             pass
 
     # Explicit "in N days" / "N days later" / "next week" / "next month"
-    if any(k in lower for k in ("next week", "agle hafte", "agla hafta", "next month", "अगले हफ्ते", "அடுத்த வாரம்")):
+    if any(
+        k in lower or k in text
+        for k in (
+            "next week",
+            "agle hafte",
+            "agla hafta",
+            "next month",
+            "अगले हफ्ते",
+            "அடுத்த வாரம்",
+            "ಮುಂದಿನ ವಾರ",
+            "mundina vaara",
+            "ಮುಂದಿನ ತಿಂಗಳು",
+        )
+    ):
         return today + timedelta(days=7), "BEYOND_3_DAYS"
 
     n_days_match = re.search(r"\b(?:in|after)\s+(\d{1,2})\s+days?\b", lower)

@@ -184,13 +184,19 @@ async def send_public_customer_chat_message(
         replies = await orch.handle_customer_turn(conversation_id, payload.text)
         conv = await session.get(Conversation, conversation_id)
         msgs = (
-            await session.execute(
-                select(Message)
-                .where(Message.conversation_id == conversation_id, Message.sender == "AI")
-                .order_by(Message.turn_index.desc())
-                .limit(len(replies))
+            (
+                await session.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conversation_id, Message.sender == "AI")
+                    .order_by(Message.turn_index.desc(), Message.created_at.desc())
+                    .limit(len(replies))
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+            if replies
+            else []
+        )
         msgs_sorted = list(reversed(msgs))
         return ChatTurnResponse(
             state=conv.state if conv else "UNKNOWN",
