@@ -271,3 +271,308 @@ async def test_unresolved_ambiguous_write_flags_human_review(db_session: AsyncSe
         await db_session.execute(select(TmsWriteOutbox).where(TmsWriteOutbox.awb == "DLV400"))
     ).scalar_one()
     assert saved.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value
+
+
+@respx.mock
+async def test_prewrite_presend_and_rate_limit_defer_without_escalating_while_auth_escalates(
+    db_session: AsyncSession,
+) -> None:
+    from app.integrations.rust_gateway_client import RustGatewayTmsClient
+
+    await _seed_shipment(db_session, "DLV500")
+    await _seed_shipment(db_session, "DLV501")
+    await _seed_shipment(db_session, "DLV502")
+    gw_url = "http://tms-gateway.test:8080"
+
+    # DLV500: pre-write GET suffers ConnectError then 429 RATE_LIMITED (90s), then sees NDR & succeeds
+    respx.get(f"{gw_url}/internal/v1/shipments/DLV500").mock(
+        side_effect=[
+            httpx.ConnectError("Gateway unreachable pre-send"),
+            httpx.Response(
+                429,
+                headers={"Retry-After": "90"},
+                json={
+                    "error": {
+                        "category": "RATE_LIMITED",
+                        "code": "RATE_LIMITED",
+                        "message": "Cooling down 90s",
+                        "upstream_status": 429,
+                        "pre_send": True,
+                        "retryable": True,
+                        "retry_after_seconds": 90,
+                    }
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "awb": "DLV500",
+                    "status": "NDR",
+                    "payment_mode": "COD",
+                    "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                    "next_attempt": None,
+                    "opted_out": False,
+                    "timeline": [],
+                },
+            ),
+        ]
+    )
+    post_500 = respx.post(f"{gw_url}/internal/v1/shipments/DLV500/reattempt").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "awb": "DLV500",
+                "status": "REATTEMPT_SCHEDULED",
+                "payment_mode": "COD",
+                "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                "next_attempt": {"date": "2026-12-28", "slot": "morning"},
+                "opted_out": False,
+            },
+        )
+    )
+
+    # DLV501: non-retryable UPSTREAM_AUTH on pre-write GET must escalate immediately
+    respx.get(f"{gw_url}/internal/v1/shipments/DLV501").mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": {
+                    "category": "UPSTREAM_AUTH",
+                    "code": "UPSTREAM_AUTH_FAILED",
+                    "message": "Invalid tenant key",
+                    "upstream_status": 403,
+                    "pre_send": False,
+                    "retryable": False,
+                    "retry_after_seconds": None,
+                }
+            },
+        )
+    )
+
+    # DLV502: pre-write GET seeing conflicting reattempt must still block duplicate write
+    respx.get(f"{gw_url}/internal/v1/shipments/DLV502").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "awb": "DLV502",
+                "status": "REATTEMPT_SCHEDULED",
+                "payment_mode": "COD",
+                "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                "next_attempt": {"date": "2026-12-29", "slot": "evening"},
+                "opted_out": False,
+                "timeline": [],
+            },
+        )
+    )
+
+    async with RustGatewayTmsClient("key-1", gateway_url=gw_url, shared_secret="sec-1") as client:
+        svc = OutboxService(db_session, client)
+
+        # 1. Pre-write ConnectError defers as PENDING with attempts == 0
+        ob1, s1 = await svc.execute_write(
+            awb="DLV500",
+            ndr_id="NDR500",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s1 is None
+        assert ob1.status == OutboxStatus.PENDING.value
+        assert ob1.attempts == 0
+        assert ob1.next_retry_at is not None
+        key1 = ob1.idempotency_key
+
+        # 2. Pre-write 429 RATE_LIMITED keeps same key, preserves attempts == 0, sets Retry-After
+        ob2, s2 = await svc.execute_write(
+            awb="DLV500",
+            ndr_id="NDR500",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s2 is None
+        assert ob2.status == OutboxStatus.PENDING.value
+        assert ob2.attempts == 0
+        assert ob2.idempotency_key == key1
+        assert ob2.last_http_status == 429
+        assert post_500.call_count == 0
+
+        # 3. Third try succeeds cleanly with exact same key and attempts == 1
+        ob3, s3 = await svc.execute_write(
+            awb="DLV500",
+            ndr_id="NDR500",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert ob3.status == OutboxStatus.SUCCEEDED.value
+        assert ob3.idempotency_key == key1
+        assert ob3.attempts == 1
+        assert s3 is not None and s3.status == "REATTEMPT_SCHEDULED"
+
+        # 4. Non-retryable UPSTREAM_AUTH escalates immediately
+        ob_auth, s_auth = await svc.execute_write(
+            awb="DLV501",
+            ndr_id="NDR501",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert s_auth is None
+        assert ob_auth.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value
+
+        # 5. Conflicting TMS reattempt still prevents duplicate booking
+        ob_conf, _ = await svc.execute_write(
+            awb="DLV502",
+            ndr_id="NDR502",
+            conversation_id=None,
+            action_type="reattempt",
+            payload={"date": "2026-12-28", "slot": "morning", "note": "ok"},
+        )
+        assert ob_conf.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value
+
+
+@respx.mock
+async def test_repeated_presend_failures_preserve_retry_budget_for_ambiguous_recovery(
+    db_session: AsyncSession,
+) -> None:
+    from app.integrations.rust_gateway_client import RustGatewayTmsClient
+
+    await _seed_shipment(db_session, "DLV600")
+    await _seed_shipment(db_session, "DLV601")
+    gw_url = "http://tms-gateway.test:8080"
+
+    # DLV600: 3 consecutive pre-send failures on POST /rto MUST NOT consume mutation budget (attempts stays 0),
+    # then a genuine 502 AMBIGUOUS_WRITE (attempts=1) -> reconciliation GET returns NDR ->
+    # safe 1 same-key retry (attempts=2) succeeds!
+    rto_keys: list[str] = []
+    attempt_no = 0
+
+    def _rto_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempt_no
+        attempt_no += 1
+        rto_keys.append(req.headers["idempotency-key"])
+        if attempt_no == 1:
+            raise httpx.ConnectError("Gateway offline pre-send")
+        if attempt_no == 2:
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "category": "STARTUP_QUARANTINE",
+                        "code": "STARTUP_QUARANTINE",
+                        "message": "Quarantined 20s",
+                        "pre_send": True,
+                        "retryable": True,
+                        "retry_after_seconds": 20,
+                    }
+                },
+            )
+        if attempt_no == 3:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "15"},
+                json={
+                    "error": {
+                        "category": "RATE_LIMITED",
+                        "code": "RATE_LIMITED",
+                        "message": "Rate limited 15s",
+                        "upstream_status": 429,
+                        "pre_send": True,
+                        "retryable": True,
+                        "retry_after_seconds": 15,
+                    }
+                },
+            )
+        if attempt_no == 4:
+            # First real transmission hits upstream 500 -> AMBIGUOUS_WRITE
+            return httpx.Response(
+                502,
+                json={
+                    "error": {
+                        "category": "AMBIGUOUS_WRITE",
+                        "code": "WRITE_UPSTREAM_5XX",
+                        "message": "Upstream 500",
+                        "upstream_status": 500,
+                        "pre_send": False,
+                        "retryable": False,
+                    }
+                },
+            )
+        # 5th call (safe same-key retry from _reconcile_ambiguous_write) succeeds!
+        return httpx.Response(
+            200,
+            json={
+                "awb": "DLV600",
+                "status": "RTO_CONFIRMED",
+                "payment_mode": "COD",
+                "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                "opted_out": False,
+            },
+        )
+
+    respx.post(f"{gw_url}/internal/v1/shipments/DLV600/rto").mock(side_effect=_rto_handler)
+    get_600 = respx.get(f"{gw_url}/internal/v1/shipments/DLV600").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "awb": "DLV600",
+                "status": "NDR",
+                "payment_mode": "COD",
+                "address": {"line1": "10 MG Road", "city": "Bengaluru", "pincode": "560038"},
+                "opted_out": False,
+                "timeline": [],
+            },
+        )
+    )
+
+    # DLV601: exceeding bounded max pre-send deferrals (> 5) escalates cleanly to NEEDS_HUMAN_REVIEW
+    respx.post(f"{gw_url}/internal/v1/shipments/DLV601/opt-out").mock(
+        side_effect=httpx.ConnectError("Persistent outage")
+    )
+
+    async with RustGatewayTmsClient("key-1", gateway_url=gw_url, shared_secret="sec-1") as client:
+        svc = OutboxService(db_session, client)
+
+        for expected_status in (None, 503, 429):
+            ob, shp = await svc.execute_write(
+                awb="DLV600",
+                ndr_id="NDR600",
+                conversation_id=None,
+                action_type="rto",
+                payload={"reason": "Refused"},
+            )
+            assert shp is None
+            assert ob.status == OutboxStatus.PENDING.value
+            # Critical assertion: pre-send rejections NEVER burned mutation attempt budget!
+            assert ob.attempts == 0
+            if expected_status is not None:
+                assert ob.last_http_status == expected_status
+
+        # 4th execute_write transmits (attempts=1 -> 502 AMBIGUOUS_WRITE -> GET -> NDR -> safe retry -> SUCCEEDED!)
+        ob_final, shp_final = await svc.execute_write(
+            awb="DLV600",
+            ndr_id="NDR600",
+            conversation_id=None,
+            action_type="rto",
+            payload={"reason": "Refused"},
+        )
+        assert get_600.call_count == 1
+        assert ob_final.status == OutboxStatus.SUCCEEDED.value
+        assert ob_final.attempts == 2
+        assert shp_final is not None and shp_final.status == "RTO_CONFIRMED"
+        assert len(set(rto_keys)) == 1 and len(rto_keys) == 5
+
+        # Bounded pre-send deferrals escalate after > 5 pre-send failures
+        for i in range(6):
+            ob_cap, _ = await svc.execute_write(
+                awb="DLV601",
+                ndr_id="NDR601",
+                conversation_id=None,
+                action_type="opt-out",
+                payload={},
+            )
+            if i < 5:
+                assert ob_cap.status == OutboxStatus.PENDING.value
+            else:
+                assert ob_cap.status == OutboxStatus.NEEDS_HUMAN_REVIEW.value

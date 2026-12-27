@@ -800,3 +800,59 @@ async def test_cross_process_python_to_live_rust_gateway_binary(tmp_path) -> Non
         mock_srv.shutdown()
         mock_srv.server_close()
 
+
+@respx.mock
+async def test_backend_startup_and_poller_do_not_call_tms_before_gateway_ready(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.db.base import Base
+    from app.db.session import create_engine_and_sessionmaker
+    from app.main import create_app
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'gate_ready.db'}"
+    engine, session_factory = create_engine_and_sessionmaker(db_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    await engine.dispose()
+
+    gw_url = "http://tms-gateway.notready:8080"
+    respx.get(f"{gw_url}/readyz").mock(return_value=httpx.Response(503, json={"status": "draining"}))
+    ndr_route = respx.get(
+        f"{gw_url}/internal/v1/ndr",
+        params={"status": "open", "page": "1", "per_page": "50"},
+    ).mock(return_value=httpx.Response(200, json=_ndr_json("DLV_NEVER", "NDR_NEVER")))
+
+    settings = Settings(
+        app_env="test",
+        ndr_poller_enabled=True,
+        ndr_poll_interval_seconds=60,
+        reminder_worker_enabled=False,
+        database_url=db_url,
+        tms_api_key="key-ready-check",
+        tms_gateway_mode="rust",
+        tms_gateway_url=gw_url,
+        gateway_shared_secret="secret-ready-check-1234",
+    )
+    app = create_app(custom_settings=settings)
+    with TestClient(app) as client:
+        # Backend starts safely and /healthz is 200 even while gateway /readyz is 503
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 503
+        # Poller deferred cycle without issuing TMS requests before readiness
+        poller = app.state.ndr_poller
+        stats = await poller.poll_once()
+        assert stats.pages_fetched == 0
+        assert ndr_route.call_count == 0
+
+    # Once gateway /readyz becomes 200, polling proceeds normally
+    respx.get(f"{gw_url}/readyz").mock(return_value=httpx.Response(200, json={"status": "ready"}))
+    async with RustGatewayTmsClient("key-ready-check", gateway_url=gw_url, shared_secret="secret-ready-check-1234") as c:
+        ready_poller = NdrPoller(
+            session_factory,
+            c,
+            readiness_check=lambda: __import__("app.integrations.rust_gateway_client", fromlist=["check_gateway_ready"]).check_gateway_ready(gw_url),
+        )
+        stats2 = await ready_poller.poll_once()
+        assert stats2.pages_fetched == 1
+        assert ndr_route.call_count == 1
+

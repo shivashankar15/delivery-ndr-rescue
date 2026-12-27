@@ -279,11 +279,10 @@ class RustGatewayTmsClient:
                     error_code="GATEWAY_UNREACHABLE",
                     retryable=True,
                 ) from exc
-            raise TmsTransientError(
+            raise TmsGatewayPreSendError(
                 f"TMS gateway unreachable on {route_label}: {type(exc).__name__}",
                 error_code="GATEWAY_UNREACHABLE",
                 retryable=True,
-                pre_send=True,
             ) from exc
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             logger.warning(
@@ -514,6 +513,19 @@ class RustGatewayTmsClient:
             is_write=True,
         )
         return self._parse_write_shipment(data, route_label)
+
+
+async def check_gateway_ready(
+    gateway_url: str, *, timeout_seconds: float = 1.5
+) -> bool:
+    """Return True iff the standalone Rust gateway responds 200 OK on /readyz."""
+    url = gateway_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(base_url=url, timeout=timeout_seconds) as client:
+            resp = await client.get("/readyz")
+            return resp.status_code == 200
+    except Exception:
+        return False
 
 
 def build_tms_client(

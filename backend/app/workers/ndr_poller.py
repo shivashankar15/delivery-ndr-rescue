@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -33,11 +34,15 @@ class NdrPoller:
         *,
         per_page: int = 50,
         poll_interval_seconds: int = 20,
+        readiness_check: Callable[[], Awaitable[bool]] | None = None,
+        on_gateway_ready: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.tms_client = tms_client
         self.per_page = per_page
         self.poll_interval_seconds = poll_interval_seconds
+        self._readiness_check = readiness_check
+        self._on_gateway_ready = on_gateway_ready
         self._next_page: int = 1
         self._stop_event = asyncio.Event()
         self._high_priority_inflight = 0
@@ -50,6 +55,18 @@ class NdrPoller:
 
     async def poll_once(self, *, max_pages: int | None = None) -> PollStats:
         stats = PollStats()
+        if self._readiness_check is not None:
+            is_ready = await self._readiness_check()
+            if not is_ready:
+                logger.info(
+                    "Deferring NDR poll cycle until Rust TMS gateway /readyz is 200 OK"
+                )
+                return stats
+        if self._on_gateway_ready is not None:
+            callback = self._on_gateway_ready
+            self._on_gateway_ready = None
+            await callback()
+
         page = self._next_page
 
         while True:

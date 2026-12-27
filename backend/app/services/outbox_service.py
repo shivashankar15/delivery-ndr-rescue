@@ -69,6 +69,74 @@ class OutboxService:
         self.session = session
         self.tms_client = tms_client
 
+    _MAX_PRE_SEND_DEFERRALS = 5
+
+    async def _count_presend_deferrals(self, awb: str, op_identity: str) -> int:
+        rows = (
+            await self.session.execute(
+                select(AuditLog).where(
+                    AuditLog.entity_type == "shipment",
+                    AuditLog.entity_id == awb,
+                    AuditLog.event_type.in_(
+                        ["TMS_PREWRITE_DEFERRED_PRE_SEND", "TMS_WRITE_DEFERRED_PRE_SEND"]
+                    ),
+                )
+            )
+        ).scalars().all()
+        return sum(
+            1
+            for r in rows
+            if isinstance(r.metadata_json, dict)
+            and r.metadata_json.get("operation_identity") == op_identity
+        )
+
+    async def _defer_presend(
+        self,
+        *,
+        outbox: TmsWriteOutbox,
+        awb: str,
+        action_type: str,
+        op_identity: str,
+        actor: str,
+        event_type: str,
+        exc: TmsGatewayPreSendError | TmsRateLimitError,
+        rollback_attempt: bool,
+    ) -> TmsWriteOutbox:
+        if rollback_attempt:
+            # Confirmed pre-send rejections never consume TMS mutation retry budget.
+            outbox.attempts = max(0, outbox.attempts - 1)
+        prior_deferrals = await self._count_presend_deferrals(awb, op_identity)
+        deferral_count = prior_deferrals + 1
+        exhausted = deferral_count > self._MAX_PRE_SEND_DEFERRALS
+
+        outbox.status = (
+            OutboxStatus.NEEDS_HUMAN_REVIEW.value
+            if exhausted
+            else OutboxStatus.PENDING.value
+        )
+        outbox.last_http_status = exc.status_code
+        outbox.last_error = str(exc)
+        delay_secs = exc.retry_after_seconds if exc.retry_after_seconds else 5
+        outbox.next_retry_at = None if exhausted else utc_now() + timedelta(seconds=delay_secs)
+        self.session.add(
+            AuditLog(
+                entity_type="shipment",
+                entity_id=awb,
+                event_type=event_type,
+                actor=actor,
+                metadata_json={
+                    "action_type": action_type,
+                    "operation_identity": op_identity,
+                    "error_code": exc.error_code,
+                    "retry_after_seconds": delay_secs,
+                    "deferral_count": deferral_count,
+                    "outbox_status": outbox.status,
+                },
+            )
+        )
+        await self.session.commit()
+        return outbox
+
     async def _lock_shipment(self, awb: str) -> Shipment | None:
         stmt = select(Shipment).where(Shipment.awb == awb)
         bind = self.session.get_bind()
@@ -295,12 +363,30 @@ class OutboxService:
                         self._apply_shipment_projection(shipment, current_tms, action_type)
                         await self.session.commit()
                         return outbox, current_tms
+                except (TmsGatewayPreSendError, TmsRateLimitError) as exc:
+                    logger.warning(
+                        "Pre-write GET /shipments deferred by gateway pre-send/rate-limit condition",
+                        extra={"extra_fields": {"awb": awb, "error_code": exc.error_code}},
+                    )
+                    await self._defer_presend(
+                        outbox=outbox,
+                        awb=awb,
+                        action_type=action_type,
+                        op_identity=op_identity,
+                        actor=actor,
+                        event_type="TMS_PREWRITE_DEFERRED_PRE_SEND",
+                        exc=exc,
+                        rollback_attempt=False,
+                    )
+                    return outbox, None
+
                 except TmsError as exc:
                     logger.warning(
                         "Pre-write GET /shipments check failed; flagging for review",
                         extra={"extra_fields": {"awb": awb, "error": str(exc)}},
                     )
                     outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                    outbox.last_http_status = exc.status_code
                     outbox.last_error = f"Pre-write shipment check failed: {exc}"
                     await self.session.commit()
                     return outbox, None
@@ -393,32 +479,18 @@ class OutboxService:
                 return outbox, None
 
             except (TmsGatewayPreSendError, TmsRateLimitError) as exc:
-                # Pre-send failure or rate-limit rejection: zero upstream mutation occurred.
-                # Keep PENDING (with retry delay) while attempts remain, or escalate after repeated failure.
-                outbox.status = (
-                    OutboxStatus.PENDING.value
-                    if outbox.attempts < 3
-                    else OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                # Confirmed pre-send or ingress rate-limit rejection: zero upstream mutation.
+                # Roll back speculative attempt counter so TMS mutation retry budget stays intact.
+                await self._defer_presend(
+                    outbox=outbox,
+                    awb=awb,
+                    action_type=action_type,
+                    op_identity=op_identity,
+                    actor=actor,
+                    event_type="TMS_WRITE_DEFERRED_PRE_SEND",
+                    exc=exc,
+                    rollback_attempt=True,
                 )
-                outbox.last_http_status = exc.status_code
-                outbox.last_error = str(exc)
-                if exc.retry_after_seconds:
-                    outbox.next_retry_at = utc_now() + timedelta(seconds=exc.retry_after_seconds)
-                self.session.add(
-                    AuditLog(
-                        entity_type="shipment",
-                        entity_id=awb,
-                        event_type="TMS_WRITE_DEFERRED_PRE_SEND",
-                        actor=actor,
-                        metadata_json={
-                            "action_type": action_type,
-                            "error_code": exc.error_code,
-                            "retry_after_seconds": exc.retry_after_seconds,
-                            "outbox_status": outbox.status,
-                        },
-                    )
-                )
-                await self.session.commit()
                 return outbox, None
 
             except TmsTransientError as exc:
@@ -451,8 +523,36 @@ class OutboxService:
     ) -> tuple[TmsWriteOutbox, TmsShipment | None]:
         try:
             reconciled = await self.tms_client.get_shipment(awb)
+        except (TmsGatewayPreSendError, TmsRateLimitError) as get_exc:
+            if outbox.status == OutboxStatus.PENDING.value and outbox.attempts == 0:
+                await self._defer_presend(
+                    outbox=outbox,
+                    awb=awb,
+                    action_type=action_type,
+                    op_identity=outbox.operation_identity,
+                    actor=actor,
+                    event_type="TMS_PREWRITE_DEFERRED_PRE_SEND",
+                    exc=get_exc,
+                    rollback_attempt=False,
+                )
+                return outbox, None
+            outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+            outbox.last_http_status = get_exc.status_code
+            outbox.last_error = f"{original_error}; reconciliation GET deferred: {get_exc}"
+            self.session.add(
+                AuditLog(
+                    entity_type="shipment",
+                    entity_id=awb,
+                    event_type="TMS_WRITE_AMBIGUOUS_HUMAN_REVIEW",
+                    actor=actor,
+                    metadata_json={"action_type": action_type},
+                )
+            )
+            await self.session.commit()
+            return outbox, None
         except TmsError as get_exc:
             outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+            outbox.last_http_status = get_exc.status_code
             outbox.last_error = f"{original_error}; reconciliation GET failed: {get_exc}"
             self.session.add(
                 AuditLog(
@@ -510,8 +610,21 @@ class OutboxService:
                     await self._ensure_opt_out_row(awb, shipment, tms_synced=True)
                 await self.session.commit()
                 return outbox, retried
+            except (TmsGatewayPreSendError, TmsRateLimitError) as retry_exc:
+                await self._defer_presend(
+                    outbox=outbox,
+                    awb=awb,
+                    action_type=action_type,
+                    op_identity=outbox.operation_identity,
+                    actor=actor,
+                    event_type="TMS_WRITE_DEFERRED_PRE_SEND",
+                    exc=retry_exc,
+                    rollback_attempt=True,
+                )
+                return outbox, None
             except TmsError as retry_exc:
                 outbox.status = OutboxStatus.NEEDS_HUMAN_REVIEW.value
+                outbox.last_http_status = retry_exc.status_code
                 outbox.last_error = f"Safe same-key retry failed: {retry_exc}"
                 await self.session.commit()
                 return outbox, None
